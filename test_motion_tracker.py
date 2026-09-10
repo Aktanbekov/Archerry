@@ -1,0 +1,309 @@
+"""Focused unit tests for the tracker geometry and trajectory primitives."""
+
+import math
+import unittest
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+
+import motion_tracker as tracker
+
+
+def make_candidate(
+    cx,
+    cy,
+    *,
+    angle=0.0,
+    length=12.0,
+    area=36.0,
+    aspect=3.0,
+    strength=100.0,
+    threshold=20,
+    motion_strength=100.0,
+    motion_fraction=0.5,
+):
+    """Return the candidate-shaped object needed by the pure tracker logic."""
+    theta = math.radians(angle)
+    half_axis = np.array(
+        [math.cos(theta), math.sin(theta)], dtype=np.float32
+    ) * (length / 2.0)
+    center = np.array([cx, cy], dtype=np.float32)
+    p1 = tuple(map(float, center - half_axis))
+    p2 = tuple(map(float, center + half_axis))
+    short_side = max(1, int(round(length / max(aspect, 1.0))))
+    return SimpleNamespace(
+        cx=float(cx),
+        cy=float(cy),
+        area=float(area),
+        box=(
+            int(round(cx - length / 2.0)),
+            int(round(cy - short_side / 2.0)),
+            max(1, int(round(length))),
+            short_side,
+        ),
+        aspect=float(aspect),
+        angle=float(angle),
+        length=float(length),
+        p1=p1,
+        p2=p2,
+        strength=float(strength),
+        threshold=int(threshold),
+        motion_strength=float(motion_strength),
+        motion_fraction=float(motion_fraction),
+    )
+
+
+def assert_box_contains_points(testcase, box, points):
+    x, y, width, height = box
+    for px, py in points:
+        testcase.assertLessEqual(x, px)
+        testcase.assertLessEqual(y, py)
+        testcase.assertGreaterEqual(x + width, px)
+        testcase.assertGreaterEqual(y + height, py)
+
+
+class RoiTests(unittest.TestCase):
+    def test_disjoint_intersection_remains_an_explicit_empty_roi(self):
+        # None means "unrestricted" to find_candidates, so a disjoint
+        # intersection must use a zero-area ROI rather than collapsing to None.
+        empty = tracker._intersect_rois(
+            (0, 0, 12, 12),
+            (40, 40, 12, 12),
+        )
+        self.assertIsNotNone(empty)
+        self.assertEqual((0, 0), empty[2:])
+
+        residual = np.zeros((80, 80), dtype=np.uint8)
+        cv2.line(residual, (50, 50), (70, 50), 255, 3)
+        params = {
+            "thresh": 20,
+            "min_area": 1,
+            "max_area": 1000,
+            "min_aspect": 10,
+            "max_aspect": 200,
+        }
+        candidates, _ = tracker.find_candidates(residual, params, empty)
+        self.assertEqual([], candidates)
+
+    def test_parse_roi_scales_source_pixels_to_working_pixels(self):
+        roi = tracker._parse_roi("20,10,40,30", 0.5, (100, 100, 3))
+        self.assertEqual((10, 5, 20, 15), roi)
+
+    def test_parse_roi_clips_negative_source_coordinates(self):
+        roi = tracker._parse_roi("-10,-5,20,15", 1.0, (100, 100, 3))
+        self.assertEqual((0, 0, 10, 10), roi)
+
+
+class AffineBoundingBoxTests(unittest.TestCase):
+    def setUp(self):
+        self.original_box = (10, 20, 30, 10)
+        self.corners = np.float32(
+            [[10, 20], [40, 20], [10, 30], [40, 30]]
+        ).reshape(-1, 1, 2)
+        self.matrix = cv2.getRotationMatrix2D((0.0, 0.0), 45.0, 1.0)
+        self.transformed_corners = cv2.transform(
+            self.corners, self.matrix
+        ).reshape(-1, 2)
+
+    def test_track_rotation_bounds_all_four_box_corners(self):
+        track = tracker.Track(25.0, 25.0, frame_idx=1)
+        track.last_box = self.original_box
+        track.apply_affine(self.matrix)
+        assert_box_contains_points(self, track.last_box, self.transformed_corners)
+
+    def test_observation_rotation_bounds_all_four_box_corners(self):
+        candidate = make_candidate(25.0, 25.0)
+        candidate.box = self.original_box
+        observation = tracker.Observation(1, candidate)
+        transformed = observation.transformed(self.matrix)
+        assert_box_contains_points(
+            self, transformed.box, self.transformed_corners
+        )
+
+
+class CandidateSelectionTests(unittest.TestCase):
+    def test_untracked_ranking_prefers_candidate_signal_score(self):
+        weaker = make_candidate(10, 10, strength=45, area=16, aspect=2)
+        stronger = make_candidate(40, 40, strength=90, area=36, aspect=3)
+        best = tracker.pick_best(
+            [weaker, stronger], None, {"search_px": 20}, None
+        )
+        self.assertIs(stronger, best)
+
+    def test_tracked_ranking_rejects_far_and_cross_axis_candidates(self):
+        track = tracker.Track(0.0, 0.0, velocity=(10.0, 0.0), frame_idx=1)
+        track.last_box = (0, 0, 12, 4)
+        aligned = make_candidate(10, 1, angle=0)
+        cross_axis = make_candidate(10, 0, angle=90, strength=255)
+        outside_gate = make_candidate(80, 0, angle=0, strength=255)
+        best = tracker.pick_best(
+            [outside_gate, cross_axis, aligned],
+            track,
+            {"search_px": 20},
+            pred=(10.0, 0.0),
+        )
+        self.assertIs(aligned, best)
+
+    def test_tracking_can_skip_a_weak_nearer_blob_for_the_arrow(self):
+        track = tracker.Track(0.0, 0.0, velocity=(10.0, 0.0), frame_idx=1)
+        weak_nearer = make_candidate(
+            10, 0, strength=22, threshold=20,
+            motion_strength=5, motion_fraction=0.0,
+        )
+        arrow = make_candidate(
+            12, 0, strength=80, threshold=20,
+            motion_strength=50, motion_fraction=0.3,
+        )
+        ranked = tracker.rank_candidates(
+            [arrow, weak_nearer], track, {"search_px": 30}, pred=(10, 0)
+        )
+        self.assertIs(weak_nearer, ranked[0])
+        accepted = next(
+            (candidate for candidate in ranked
+             if tracker.candidate_continues_flight(track, candidate, 2)),
+            None,
+        )
+        self.assertIs(arrow, accepted)
+
+    def test_pairwise_motion_recovers_a_faint_arrow_not_static_residual(self):
+        track = tracker.Track(0.0, 0.0, velocity=(10.0, 0.0), frame_idx=1)
+        faint_arrow = make_candidate(
+            10, 0, strength=22, threshold=20,
+            motion_strength=24, motion_fraction=0.2,
+        )
+        static_residual = make_candidate(
+            10, 0, strength=22, threshold=20,
+            motion_strength=24, motion_fraction=0.0,
+        )
+        self.assertTrue(
+            tracker.candidate_continues_flight(track, faint_arrow, 2)
+        )
+        self.assertFalse(
+            tracker.candidate_continues_flight(track, static_residual, 2)
+        )
+
+    def test_recovery_budget_prevents_repeated_track_hijacks(self):
+        track = tracker.Track(
+            0.0, 0.0, velocity=(10.0, 0.0), frame_idx=1,
+            max_recoveries=1,
+        )
+        track.misses = 1
+        track.recovery_count = 1
+        arrow_like_blob = make_candidate(20, 0, strength=100, threshold=20)
+        self.assertFalse(
+            tracker.candidate_continues_flight(track, arrow_like_blob, 3)
+        )
+
+    def test_high_fps_hold_uses_pair_motion_inside_radial_corridor(self):
+        # Regression coordinates from output.mp4: interpolation makes the
+        # centroid briefly lag the fitted tangent, despite strong pair motion.
+        points = [
+            (907.8, 463.5), (883.6, 475.0), (861.3, 487.3),
+            (838.6, 500.7), (819.6, 512.5), (801.8, 524.2),
+            (784.7, 536.1), (768.2, 549.4), (757.0, 557.2),
+            (739.9, 571.9), (728.6, 577.7), (706.3, 595.8),
+        ]
+        track = tracker.Track(
+            *points[-1], velocity=(-8.0, 14.0), frame_idx=1801,
+            allow_frame_holds=True,
+        )
+        track.history = points
+        track.tip_history = list(points)
+        track.frame_history = list(range(1790, 1802))
+        track.last_measurement = points[-1]
+        track.last_frame = 1801
+        track.peak_speed = 32.3
+        held_arrow = make_candidate(
+            699.5, 600.3, aspect=1.0, strength=45.2, threshold=21,
+            motion_strength=50.6, motion_fraction=0.4,
+        )
+        self.assertTrue(track.measurement_is_flight(held_arrow, 1802))
+
+
+class TrajectoryAcquirerTests(unittest.TestCase):
+    def test_confirms_three_coherent_fast_observations(self):
+        acquirer = tracker.TrajectoryAcquirer(max_hypotheses=12)
+        shape = (200, 300)
+        self.assertIsNone(
+            acquirer.update([make_candidate(20, 30, angle=10)], 1, 5.0, shape)
+        )
+        self.assertIsNone(
+            acquirer.update([make_candidate(30, 32, angle=10)], 2, 5.0, shape)
+        )
+        observations = acquirer.update(
+            [make_candidate(40, 34, angle=10)], 3, 5.0, shape
+        )
+        self.assertIsNotNone(observations)
+        self.assertEqual([1, 2, 3], [item.frame for item in observations])
+
+    def test_rejects_a_sharp_turn_and_slow_motion(self):
+        shape = (200, 300)
+        turning = tracker.TrajectoryAcquirer(max_hypotheses=12)
+        turning.update([make_candidate(10, 10, angle=0)], 1, 5.0, shape)
+        turning.update([make_candidate(20, 10, angle=0)], 2, 5.0, shape)
+        result = turning.update(
+            [make_candidate(20, 25, angle=90)], 3, 5.0, shape
+        )
+        self.assertIsNone(result)
+
+        slow = tracker.TrajectoryAcquirer(max_hypotheses=12)
+        slow.update([make_candidate(10, 50)], 1, 5.0, shape)
+        slow.update([make_candidate(12, 50)], 2, 5.0, shape)
+        result = slow.update([make_candidate(14, 50)], 3, 5.0, shape)
+        self.assertIsNone(result)
+
+
+class ShotResultTests(unittest.TestCase):
+    def test_report_contains_frame_times_and_normalized_landing(self):
+        track = tracker.Track(10.0, 20.0, velocity=(4.0, 0.0), frame_idx=12)
+        track.history.append((20.0, 20.0))
+        track.tip_history.append((20.0, 20.0))
+        result = tracker.ShotResult(
+            7,
+            track,
+            end_frame=30,
+            frame_shape=(100, 200),
+            persistent=True,
+            scene=2,
+            landing=(50.0, 25.0),
+        )
+        report = result.as_dict((100, 200), fps=20.0, scale=0.5)
+        self.assertEqual(0.55, report["start_seconds"])
+        self.assertEqual(0.6, report["impact_seconds"])
+        self.assertEqual(1.45, report["confirmed_seconds"])
+        self.assertEqual(12, report["last_visible_frame"])
+        self.assertEqual(13, report["impact_frame"])
+        self.assertEqual(30, report["confirmed_frame"])
+        self.assertEqual([100.0, 50.0], report["landing_px"])
+        self.assertEqual([100.0, 50.0], report["landing_source_px"])
+        self.assertEqual([50.0, 25.0], report["landing_working_px"])
+        self.assertEqual([0.25, 0.25], report["landing_normalized"])
+        self.assertEqual(2, report["visible_points"])
+        self.assertEqual(2, report["scene"])
+
+    def test_affine_updates_overlay_but_preserves_report_coordinates(self):
+        track = tracker.Track(10.0, 20.0, velocity=(4.0, 0.0), frame_idx=1)
+        result = tracker.ShotResult(
+            1,
+            track,
+            end_frame=2,
+            frame_shape=(100, 200),
+            persistent=False,
+            scene=0,
+            landing=(30.0, 40.0),
+        )
+        original_report = result.as_dict((100, 200), fps=30.0)
+        matrix = np.float32([[1, 0, 7], [0, 1, -3]])
+        result.apply_affine(matrix)
+        transformed_report = result.as_dict((100, 200), fps=30.0)
+        self.assertEqual((37.0, 37.0), result.landing)
+        self.assertEqual((30.0, 40.0), result.report_landing)
+        self.assertEqual(
+            original_report["landing_source_px"],
+            transformed_report["landing_source_px"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

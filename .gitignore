@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Media: source clips and rendered output (too large for git)
+*.mp4
+*.mov
+*.avi
+captures/
+
+# Generated tracking output
+shots_*.json
+
+# Swift
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj
+Package.resolved

@@ -1,0 +1,2069 @@
+#!/usr/bin/env python3
+"""
+Four-panel trajectory and impact tracker for fast, small objects.
+
+Panels:
+  [ original + overlay ] [ stabilised background ]
+  [ residual, brightened ] [ gray frame N ]
+
+Detection uses a stabilised, slowly-updated background rather than a plain
+frame-to-frame absolute difference.  That distinction is important: a plain
+difference contains an equally plausible blob at both the old and new arrow
+positions and loses the arrow completely as soon as it stops.  The background
+residual contains the current arrow only and keeps showing it after impact.
+
+Keys:
+  space  pause / resume
+  a      toggle manual ROI mode (drag a box on the 'tracker' window)
+  c      lock onto the current best candidate
+  d      cancel lock, return to auto-scan
+  .      step one frame (while paused)
+  r      restart the clip from the first frame
+  s      save the current 4-panel composite to disk
+  q      quit
+
+Usage:
+  python motion_tracker.py --source shot.mp4
+  python motion_tracker.py --source 0
+  python motion_tracker.py --source shot.mp4 --headless --report shot.json
+"""
+
+import argparse
+import json
+import time
+from collections import deque
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+# --------------------------------------------------------------------------
+# Tunables. These are starting points; use the trackbars to find real values
+# for your footage, then hard-code what works.
+# --------------------------------------------------------------------------
+# Measured on 2160x3840 60fps handheld phone footage: the arrow streak runs
+# 405-1694 px^2, aspect 1.7-5.2, 34-135 px long, moving ~60 px/frame. At
+# thresh 55 / blur 9 that footage yields <1 stray blob per frame, so these
+# are measured values rather than starting points. Areas are px^2 at the
+# working resolution, so --scale rescales them automatically.
+DEFAULTS = {
+    "thresh": 55,        # diff intensity that counts as motion (0-255)
+    "blur": 9,           # gaussian kernel, odd. Kills sensor noise.
+    "min_area": 200,     # px^2. Below this = noise.
+    "max_area": 6000,    # px^2. Above this = camera shake or a cloud.
+    "min_aspect": 15,    # x10. Arrow streaks are elongated; 15 means ratio 1.5
+    "max_aspect": 120,   # x10. Above ratio 12 it is a letterbox seam, not an
+                         # arrow -- measured arrows never exceed 5.3.
+    "search_px": 200,    # radius of the predicted-position search window
+    "coast_frames": 8,   # how long to keep a lock alive with no detection
+}
+
+# Track creation and impact are deliberately not exposed as sliders.  A slider
+# can make a weak one-frame blob look convincing, but it cannot establish that
+# the blob follows a physically coherent flight.  These values are scaled by
+# resolution and source FPS in main().
+ACQUIRE_CONFIRM_FRAMES = 3
+ACQUIRE_MAX_HYPOTHESES = 24
+REF_FPS = 60.0
+REF_MIN_SPEED = 15.0       # px/frame at REF_DIAG and REF_FPS
+MAX_TURN_DEG = 38.0
+IMPACT_HOLD_FRAMES = 3
+BACKGROUND_ALPHA = 0.08
+DISTURBANCE_FRACTION = 0.075
+
+# Warping the previous frame pulls undefined content in at the edges, which
+# BORDER_REPLICATE smears into a bright band -- a huge, highly elongated
+# "object" hugging the frame edge. Blank that margin out of the diff. Given
+# at the reference resolution below; scaled to whatever is actually loaded.
+BORDER_PX = 120
+
+# While a track is alive, detection is already gated to a small window around
+# the prediction and scored by distance, so the acquisition filters can be
+# relaxed. Both matter near impact: the arrow slows, so the streak shortens
+# (area falls) and stops being a streak at all (aspect falls to ~1.0). Held
+# at acquisition strength, those two filters drop the arrow several frames
+# before it lands -- while still being what stops round noise starting a
+# track in the first place.
+TRACK_AREA_RELAX = 0.3
+TRACK_ASPECT_RELAX = 10      # x10, i.e. ratio 1.0: shape no longer required
+
+# The area tunables above were measured at this resolution. Everything is
+# rescaled from it, so the same defaults work on 4K, 1080p or anything else.
+REF_DIAG = float(np.hypot(2160, 3840))
+
+# name -> trackbar maximum. Only these are live-adjustable; anything in
+# DEFAULTS but not here is read from DEFAULTS and never touched at runtime.
+TRACKBARS = [
+    ("thresh", 120), ("blur", 21), ("min_area", 2000),
+    ("max_area", 20000), ("min_aspect", 60), ("max_aspect", 400),
+    ("search_px", 400),
+]
+
+PANEL_W = 640   # default width of each panel in the composite
+RAIL_W = 320    # width of the control column beside the panels
+
+
+# --------------------------------------------------------------------------
+# Stabilisation
+# --------------------------------------------------------------------------
+class Stabiliser:
+    """
+    Warps the previous frame into the current frame's coordinate system so that
+    camera motion does not show up in the difference image.
+
+    Without this, a handheld phone at 240fps makes the entire frame light up
+    and every detection is garbage. This is the single most important step
+    for handheld footage.
+    """
+
+    def __init__(self, max_corners=200):
+        self.max_corners = max_corners
+        self.last_matrix = None
+        self.last_quality = None
+
+    def estimate(self, prev_gray, cur_gray):
+        """
+        Estimate prev->current camera motion.
+
+        A forward/backward optical-flow check removes points on waving leaves,
+        limbs and compression glitches before RANSAC.  ``quality`` is returned
+        for diagnostics and, more importantly, lets the caller distinguish a
+        trustworthy warp from a scene cut instead of silently diffing two
+        unrelated frames.
+        """
+        pts_prev = cv2.goodFeaturesToTrack(
+            prev_gray, maxCorners=self.max_corners,
+            qualityLevel=0.01, minDistance=20, blockSize=7,
+        )
+        if pts_prev is None or len(pts_prev) < 12:
+            self.last_matrix, self.last_quality = None, None
+            return None, None
+
+        pts_cur, status, _ = cv2.calcOpticalFlowPyrLK(
+            prev_gray, cur_gray, pts_prev, None,
+            winSize=(21, 21), maxLevel=3,
+        )
+        if pts_cur is None:
+            self.last_matrix, self.last_quality = None, None
+            return None, None
+
+        pts_back, status_back, _ = cv2.calcOpticalFlowPyrLK(
+            cur_gray, prev_gray, pts_cur, None,
+            winSize=(21, 21), maxLevel=3,
+        )
+        if pts_back is None:
+            self.last_matrix, self.last_quality = None, None
+            return None, None
+
+        ok = (status.flatten() == 1) & (status_back.flatten() == 1)
+        fb_error = np.linalg.norm(
+            pts_prev.reshape(-1, 2) - pts_back.reshape(-1, 2), axis=1
+        )
+        ok &= fb_error < 1.5
+        good_prev = pts_prev.reshape(-1, 2)[ok]
+        good_cur = pts_cur.reshape(-1, 2)[ok]
+        if len(good_prev) < 12:
+            self.last_matrix, self.last_quality = None, None
+            return None, None
+
+        matrix, inliers = cv2.estimateAffinePartial2D(
+            good_prev, good_cur, method=cv2.RANSAC, ransacReprojThreshold=3.0,
+        )
+        if matrix is None:
+            self.last_matrix, self.last_quality = None, None
+            return None, None
+
+        linear = matrix[:, :2]
+        scale = float(np.sqrt(abs(np.linalg.det(linear))))
+        rotation = float(np.degrees(np.arctan2(linear[1, 0], linear[0, 0])))
+        translation = float(np.hypot(matrix[0, 2], matrix[1, 2]))
+        diag = float(np.hypot(*cur_gray.shape))
+        inlier_mask = inliers.ravel().astype(bool) if inliers is not None else None
+        inlier_count = int(inlier_mask.sum()) if inlier_mask is not None else 0
+        inlier_ratio = inlier_count / max(len(good_prev), 1)
+
+        # Adjacent handheld frames can move, but a huge scale/rotation/jump is
+        # a cut or a corrupt optical-flow estimate, never useful stabilisation.
+        if (not 0.90 <= scale <= 1.10 or abs(rotation) > 12.0 or
+                translation > 0.12 * diag or inlier_count < 10 or
+                inlier_ratio < 0.35):
+            self.last_matrix, self.last_quality = None, None
+            return None, None
+
+        projected = cv2.transform(good_prev.reshape(-1, 1, 2), matrix)
+        errors = np.linalg.norm(projected.reshape(-1, 2) - good_cur, axis=1)
+        if inlier_mask is not None and inlier_mask.any():
+            errors = errors[inlier_mask]
+        quality = {
+            "inliers": inlier_count,
+            "inlier_ratio": float(inlier_ratio),
+            "rmse": float(np.sqrt(np.mean(errors * errors))),
+            "scale": scale,
+            "rotation": rotation,
+            "translation": translation,
+        }
+        self.last_matrix, self.last_quality = matrix, quality
+        return matrix, quality
+
+    @staticmethod
+    def warp(image, matrix, shape, border_mode=cv2.BORDER_REPLICATE):
+        h, w = shape[:2]
+        return cv2.warpAffine(
+            image, matrix, (w, h), flags=cv2.INTER_LINEAR,
+            borderMode=border_mode,
+        )
+
+    def align(self, prev_gray, cur_gray):
+        """Backward-compatible convenience wrapper used by older callers."""
+        matrix, _ = self.estimate(prev_gray, cur_gray)
+        if matrix is None:
+            return prev_gray, False
+
+        warped = self.warp(prev_gray, matrix, cur_gray.shape)
+        return warped, True
+
+
+# --------------------------------------------------------------------------
+# Detection
+# --------------------------------------------------------------------------
+class Candidate:
+    __slots__ = (
+        "cx", "cy", "area", "box", "aspect", "angle", "length",
+        "p1", "p2", "strength", "threshold", "motion_strength",
+        "motion_fraction",
+    )
+
+    def __init__(self, contour):
+        m = cv2.moments(contour)
+        if m["m00"] > 0:
+            self.cx = m["m10"] / m["m00"]
+            self.cy = m["m01"] / m["m00"]
+        else:
+            x, y, w, h = cv2.boundingRect(contour)
+            self.cx, self.cy = x + w / 2.0, y + h / 2.0
+
+        self.area = cv2.contourArea(contour)
+        self.box = cv2.boundingRect(contour)
+
+        # minAreaRect gives the true elongation of a blur streak, which an
+        # axis-aligned bounding box would miss for diagonal flight paths.
+        (rcx, rcy), (rw, rh), ang = cv2.minAreaRect(contour)
+        long_side, short_side = max(rw, rh), max(min(rw, rh), 1e-6)
+        self.aspect = long_side / short_side
+        self.length = long_side
+        self.angle = ang if rw >= rh else ang + 90.0
+        theta = np.radians(self.angle)
+        dx = np.cos(theta) * long_side * 0.5
+        dy = np.sin(theta) * long_side * 0.5
+        self.p1 = (float(rcx - dx), float(rcy - dy))
+        self.p2 = (float(rcx + dx), float(rcy + dy))
+        self.strength = 0.0
+        self.threshold = 0
+        self.motion_strength = 0.0
+        self.motion_fraction = 0.0
+
+    def translate(self, dx, dy):
+        self.cx += dx
+        self.cy += dy
+        x, y, w, h = self.box
+        self.box = (x + int(dx), y + int(dy), w, h)
+        self.p1 = (self.p1[0] + dx, self.p1[1] + dy)
+        self.p2 = (self.p2[0] + dx, self.p2[1] + dy)
+        return self
+
+    def tip(self, velocity):
+        """Return the leading endpoint of the fitted streak/shaft."""
+        vx, vy = velocity
+        if abs(vx) + abs(vy) < 1e-6:
+            return (self.cx, self.cy)
+        projection1 = self.p1[0] * vx + self.p1[1] * vy
+        projection2 = self.p2[0] * vx + self.p2[1] * vy
+        return self.p1 if projection1 >= projection2 else self.p2
+
+
+def find_candidates(diff, params, roi=None):
+    """Threshold the difference image and return plausible moving blobs."""
+    # Morphology needs a few pixels of context beyond a tracking ROI.  Cropping
+    # first clipped streaks at the gate edge and biased their endpoint toward
+    # the prediction, which is especially damaging at impact.
+    work = diff
+    offset = (0, 0)
+    if roi is not None:
+        x, y, w, h = roi
+        if w <= 0 or h <= 0:
+            return [], np.zeros((0, 0), np.uint8)
+        pad = 3
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(diff.shape[1], x + w + pad), min(diff.shape[0], y + h + pad)
+        work = diff[y0:y1, x0:x1]
+        offset = (x0, y0)
+
+    _, mask = cv2.threshold(work, params["thresh"], 255, cv2.THRESH_BINARY)
+    # An isotropic opening deletes a one- or two-pixel arrow shaft.  Closing
+    # joins compression-broken pieces while the area/shape tests below remove
+    # isolated noise without erasing the object we are looking for.
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8), iterations=1
+    )
+    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3)),
+                      iterations=1)
+
+    contours, _ = cv2.findContours(
+        mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    out = []
+    min_aspect = params["min_aspect"] / 10.0
+    max_aspect = params["max_aspect"] / 10.0
+    for c in contours:
+        cand = Candidate(c)
+        if not (params["min_area"] <= cand.area <= params["max_area"]):
+            continue
+        if not (min_aspect <= cand.aspect <= max_aspect):
+            continue
+        bx, by, bw, bh = cand.box
+        patch = work[by:by + bh, bx:bx + bw]
+        if patch.size:
+            cand.strength = float(np.mean(patch[patch > params["thresh"]])) \
+                if np.any(patch > params["thresh"]) else 0.0
+        cand.threshold = int(params["thresh"])
+        cand.translate(*offset)
+
+        if roi is not None:
+            rx, ry, rw_, rh_ = roi
+            if not (rx <= cand.cx < rx + rw_ and ry <= cand.cy < ry + rh_):
+                continue
+        out.append(cand)
+
+    if roi is not None:
+        rx, ry, rw_, rh_ = roi
+        mx0, my0 = rx - offset[0], ry - offset[1]
+        mask = mask[my0:my0 + rh_, mx0:mx0 + rw_]
+    return out, mask
+
+
+def adaptive_diff_threshold(diff, bounds, ceiling):
+    """Scene-adaptive threshold based on robust background residual noise."""
+    x0, y0, x1, y1 = bounds
+    sample = diff[y0:y1:4, x0:x1:4].astype(np.float32).ravel()
+    if sample.size < 64:
+        return max(8, int(ceiling))
+    median = float(np.median(sample))
+    mad = float(np.median(np.abs(sample - median)))
+    sigma = max(1.0, 1.4826 * mad)
+    # ``ceiling`` remains a useful UI control, but clean footage is allowed a
+    # lower threshold so a thin, anti-aliased shaft survives resampling.
+    return int(np.clip(median + 6.0 * sigma + 3.0, 10, max(10, ceiling)))
+
+
+def angle_difference(a, b):
+    """Smallest unoriented line-angle difference, in degrees (0..90)."""
+    return abs((a - b + 90.0) % 180.0 - 90.0)
+
+
+def content_bounds(gray, level=8):
+    """
+    Locate the real picture inside a padded frame, as (x0, y0, x1, y1).
+
+    Phone and social exports are routinely letterboxed with black bars. The
+    bar edge is a hard, perfectly straight boundary, so stabilisation smears
+    picture across it and leaves a bright line in every diff -- an extremely
+    elongated "object" that never moves and never goes away, which the
+    tracker will happily lock onto for the whole clip. Find the padding once
+    and keep everything inside it.
+    """
+    rows = np.where(gray.mean(axis=1) > level)[0]
+    cols = np.where(gray.mean(axis=0) > level)[0]
+    if len(rows) < 8 or len(cols) < 8:          # not padded, or a black frame
+        return (0, 0, gray.shape[1], gray.shape[0])
+    return (int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1)
+
+
+# --------------------------------------------------------------------------
+# Track
+# --------------------------------------------------------------------------
+class Observation:
+    """Small, transformable snapshot of a candidate used during acquisition."""
+
+    __slots__ = (
+        "frame", "cx", "cy", "area", "box", "aspect", "angle", "length",
+        "p1", "p2", "strength", "threshold", "motion_strength",
+        "motion_fraction",
+    )
+
+    def __init__(self, frame, cand):
+        self.frame = int(frame)
+        for name in ("cx", "cy", "area", "box", "aspect", "angle", "length",
+                     "p1", "p2", "strength", "threshold", "motion_strength",
+                     "motion_fraction"):
+            setattr(self, name, getattr(cand, name, 0.0))
+
+    def transformed(self, matrix):
+        clone = object.__new__(Observation)
+        for name in self.__slots__:
+            setattr(clone, name, getattr(self, name))
+        x, y, w, h = self.box
+        points = np.float32([
+            [self.cx, self.cy], self.p1, self.p2,
+            [x, y], [x + w, y], [x + w, y + h], [x, y + h],
+        ]).reshape(-1, 1, 2)
+        out = cv2.transform(points, matrix).reshape(-1, 2)
+        clone.cx, clone.cy = map(float, out[0])
+        clone.p1, clone.p2 = tuple(out[1]), tuple(out[2])
+        x0, y0 = np.floor(out[3:7].min(axis=0)).astype(int)
+        x1, y1 = np.ceil(out[3:7].max(axis=0)).astype(int)
+        clone.box = (int(x0), int(y0), max(1, int(x1 - x0)),
+                     max(1, int(y1 - y0)))
+        axis = out[2] - out[1]
+        clone.length = float(np.hypot(*axis))
+        clone.angle = float(np.degrees(np.arctan2(axis[1], axis[0])))
+        return clone
+
+
+class Tracklet:
+    """A short motion hypothesis which must earn a real tracker lock."""
+
+    __slots__ = ("observations", "score")
+
+    def __init__(self, observations, score=0.0):
+        self.observations = observations
+        self.score = float(score)
+
+    @property
+    def velocity(self):
+        if len(self.observations) < 2:
+            return (0.0, 0.0)
+        a, b = self.observations[-2:]
+        dt = max(1, b.frame - a.frame)
+        return ((b.cx - a.cx) / dt, (b.cy - a.cy) / dt)
+
+    def transformed(self, matrix):
+        return Tracklet([o.transformed(matrix) for o in self.observations],
+                        self.score)
+
+
+class TrajectoryAcquirer:
+    """
+    Multi-frame acquisition beam.
+
+    A global one-frame argmax inevitably locks onto camera shake or a moving
+    person.  These hypotheses are confirmed only after their positions form a
+    fast, directionally consistent path whose fitted streaks point along it.
+    """
+
+    def __init__(self, max_hypotheses=32):
+        self.max_hypotheses = max_hypotheses
+        self.hypotheses = []
+
+    def clear(self):
+        self.hypotheses.clear()
+
+    def transform(self, matrix):
+        self.hypotheses = [h.transformed(matrix) for h in self.hypotheses]
+
+    @staticmethod
+    def _transition(tracklet, cand, frame, min_speed, max_speed, diag):
+        last = tracklet.observations[-1]
+        dt = frame - last.frame
+        if not 1 <= dt <= 2:
+            return None
+        dx, dy = cand.cx - last.cx, cand.cy - last.cy
+        speed = float(np.hypot(dx, dy) / dt)
+        if speed < min_speed or speed > min(max_speed, 0.8 * diag):
+            return None
+        move_angle = float(np.degrees(np.arctan2(dy, dx)))
+        current_axis_error = angle_difference(cand.angle, move_angle)
+        previous_axis_error = angle_difference(last.angle, move_angle)
+        # Both streaks should broadly agree with the displacement.  Taking
+        # only the better of the two lets a perpendicular new blob inherit
+        # credibility from the previous real arrow observation.
+        if current_axis_error > 60.0 or previous_axis_error > 75.0:
+            return None
+
+        penalty = (current_axis_error + 0.5 * previous_axis_error) / 24.0
+        if len(tracklet.observations) >= 2:
+            vx, vy = tracklet.velocity
+            old_speed = max(float(np.hypot(vx, vy)), 1e-6)
+            direction_error = abs((move_angle - np.degrees(np.arctan2(vy, vx))
+                                   + 180.0) % 360.0 - 180.0)
+            if direction_error > 45.0 or not 0.30 <= speed / old_speed <= 3.0:
+                return None
+            pred_x, pred_y = last.cx + vx * dt, last.cy + vy * dt
+            prediction_error = float(np.hypot(cand.cx - pred_x,
+                                              cand.cy - pred_y))
+            if prediction_error > max(12.0, old_speed * 0.9 * dt):
+                return None
+            penalty += direction_error / 15.0 + prediction_error / max(old_speed, 8.0)
+        return penalty
+
+    @staticmethod
+    def _confirmed(tracklet, min_speed):
+        obs = tracklet.observations
+        if len(obs) < 3:
+            return False
+        vx, vy = tracklet.velocity
+        speed = float(np.hypot(vx, vy))
+        move_angle = float(np.degrees(np.arctan2(vy, vx)))
+        first, last = obs[0], obs[-1]
+        elapsed = max(1, last.frame - first.frame)
+        net_speed = np.hypot(last.cx - first.cx, last.cy - first.cy) / elapsed
+        if net_speed < min_speed:
+            return False
+        points = np.float32([[o.cx, o.cy] for o in obs])
+        centered = points - points.mean(axis=0)
+        _, singular, _ = np.linalg.svd(centered, full_matrices=False)
+        linearity = singular[1] / max(singular[0], 1e-6) if len(singular) > 1 else 0.0
+        return linearity < 0.35 and tracklet.score / (len(obs) - 1) < 5.0
+
+    def update(self, candidates, frame, min_speed, frame_shape):
+        diag = float(np.hypot(*frame_shape[:2]))
+        max_speed = 12.0 * min_speed
+        # Large contours and long edges get plenty of raw score; cap aspect so
+        # a letterbox/cut seam cannot crowd every real arrow out of the beam.
+        high_signal = [
+            c for c in candidates
+            if c.strength >= max(32.0, 2.0 * max(c.threshold, 1))
+        ]
+        ranked = sorted(
+            high_signal,
+            key=lambda c: c.strength * np.sqrt(max(c.area, 1.0)) *
+                          min(c.aspect, 6.0),
+            reverse=True,
+        )[:20]
+
+        extended = []
+        for hypothesis in self.hypotheses:
+            for cand in ranked:
+                penalty = self._transition(hypothesis, cand, frame,
+                                           min_speed, max_speed, diag)
+                if penalty is None:
+                    continue
+                extended.append(Tracklet(
+                    hypothesis.observations + [Observation(frame, cand)],
+                    hypothesis.score + penalty,
+                ))
+
+        spawned = [Tracklet([Observation(frame, c)]) for c in ranked]
+        survivors = extended + [
+            h for h in self.hypotheses
+            if frame - h.observations[-1].frame <= 1
+        ] + spawned
+        survivors.sort(key=lambda h: (-len(h.observations), h.score))
+
+        # Collapse hypotheses ending at the same candidate.  Without this, a
+        # busy frame can fill the whole beam with trivial variants of one blob.
+        kept = []
+        for hypothesis in survivors:
+            end = hypothesis.observations[-1]
+            duplicate = any(
+                len(other.observations) == len(hypothesis.observations) and
+                other.observations[-1].frame == end.frame and
+                np.hypot(other.observations[-1].cx - end.cx,
+                         other.observations[-1].cy - end.cy) < 3.0
+                for other in kept
+            )
+            if not duplicate:
+                kept.append(hypothesis)
+            if len(kept) >= self.max_hypotheses:
+                break
+        self.hypotheses = kept
+
+        confirmed = [h for h in extended if self._confirmed(h, min_speed)]
+        if not confirmed:
+            return None
+        confirmed.sort(key=lambda h: (-len(h.observations), h.score))
+        winner = confirmed[0]
+        self.clear()
+        return winner.observations
+
+
+class Track:
+    """
+    Constant-velocity Kalman filter over the centroid.
+
+    This is what turns per-frame blob detection into tracking. Its real job is
+    to shrink the search area: instead of asking "which of 300 blobs in this
+    frame is the arrow", we ask "which blob is near where the arrow should be".
+    """
+
+    def __init__(self, cx, cy, velocity=(0.0, 0.0), frame_idx=0,
+                 allow_frame_holds=False, max_recoveries=1):
+        self.kf = cv2.KalmanFilter(4, 2)
+        self.kf.transitionMatrix = np.array(
+            [[1, 0, 1, 0],
+             [0, 1, 0, 1],
+             [0, 0, 1, 0],
+             [0, 0, 0, 1]], np.float32
+        )
+        self.kf.measurementMatrix = np.eye(2, 4, dtype=np.float32)
+        self.kf.processNoiseCov = np.diag([0.5, 0.5, 2.0, 2.0]).astype(np.float32)
+        self.kf.measurementNoiseCov = np.eye(2, dtype=np.float32) * 1.5
+        self.kf.errorCovPost = np.eye(4, dtype=np.float32) * 4.0
+        vx, vy = velocity
+        self.kf.statePost = np.array([[cx], [cy], [vx], [vy]], np.float32)
+
+        self.misses = 0
+        self.history = [(cx, cy)]
+        self.tip_history = [(cx, cy)]
+        self.frame_history = [int(frame_idx)]
+        self.last_box = None
+        self.last_angle = None
+        self.last_measurement = (float(cx), float(cy))
+        self.last_frame = int(frame_idx)
+        self.start_frame = int(frame_idx)
+        self.peak_speed = float(np.hypot(vx, vy))
+        self.stationary_hits = 0
+        self.slow_hits = 0
+        self.allow_frame_holds = bool(allow_frame_holds)
+        self.recovery_count = 0
+        self.max_recoveries = int(max_recoveries)
+        self.last_was_recovery = False
+        self.confirmed = False
+        self.impact_search = False
+        self.impact_start_frame = None
+        self.impact_residuals = deque(maxlen=8)
+
+    @classmethod
+    def from_observations(cls, observations, allow_frame_holds=False,
+                          max_recoveries=1):
+        diffs = []
+        for a, b in zip(observations, observations[1:]):
+            dt = max(1, b.frame - a.frame)
+            diffs.append(((b.cx - a.cx) / dt, (b.cy - a.cy) / dt))
+        velocity = tuple(np.median(np.float32(diffs), axis=0)) if diffs else (0.0, 0.0)
+        last = observations[-1]
+        track = cls(
+            last.cx, last.cy, velocity, last.frame,
+            allow_frame_holds=allow_frame_holds,
+            max_recoveries=max_recoveries,
+        )
+        track.history = [(float(o.cx), float(o.cy)) for o in observations]
+        track.tip_history = [
+            tuple(o.p1 if o.p1[0] * velocity[0] + o.p1[1] * velocity[1] >=
+                          o.p2[0] * velocity[0] + o.p2[1] * velocity[1]
+                          else o.p2)
+            for o in observations
+        ]
+        track.frame_history = [o.frame for o in observations]
+        track.start_frame = observations[0].frame
+        track.last_frame = last.frame
+        track.last_measurement = (float(last.cx), float(last.cy))
+        track.last_box = last.box
+        track.last_angle = last.angle
+        track.confirmed = True
+        return track
+
+    def predict(self):
+        s = self.kf.predict()
+        return float(s[0, 0]), float(s[1, 0])
+
+    def correct(self, cand, frame_idx=None):
+        if frame_idx is None:
+            frame_idx = self.last_frame + 1
+        dt = max(1, int(frame_idx) - self.last_frame)
+        dx = (cand.cx - self.last_measurement[0]) / dt
+        dy = (cand.cy - self.last_measurement[1]) / dt
+        observed_speed = float(np.hypot(dx, dy))
+        direction = (dx, dy) if observed_speed > 1.0 else self.velocity
+        previous_peak = max(self.peak_speed, 1.0)
+        stationary_limit = max(2.0, 0.12 * previous_peak)
+        was_recovery = self.misses > 0
+        if self.peak_speed > 4.0 and observed_speed <= stationary_limit:
+            self.stationary_hits += 1
+        else:
+            self.stationary_hits = 0
+        if observed_speed <= 0.30 * previous_peak:
+            self.slow_hits += 1
+        else:
+            self.slow_hits = 0
+        if was_recovery:
+            self.recovery_count += 1
+        self.last_was_recovery = was_recovery
+        self.peak_speed = max(self.peak_speed, observed_speed)
+
+        self.kf.correct(
+            np.array([[cand.cx], [cand.cy]], np.float32)
+        )
+        self.misses = 0
+        self.last_box = cand.box
+        self.last_angle = cand.angle
+        self.last_measurement = (float(cand.cx), float(cand.cy))
+        self.last_frame = int(frame_idx)
+        self.history.append((cand.cx, cand.cy))
+        self.tip_history.append(tuple(map(float, cand.tip(direction))))
+        self.frame_history.append(int(frame_idx))
+        if len(self.history) > 120:
+            self.history.pop(0)
+            self.tip_history.pop(0)
+            self.frame_history.pop(0)
+
+    def coast(self):
+        """
+        Advance on the model alone, with nothing seen this frame.
+
+        The predicted point is deliberately NOT added to `history`. History is
+        what gets drawn as the flight path, and a coasted point is a guess
+        extrapolated at a frozen velocity -- drawing it identically to a real
+        detection paints a straight line the arrow never flew, which is
+        exactly how a lost track ends up looking like a wrong track.
+        """
+        self.misses += 1
+
+    @property
+    def velocity(self):
+        return float(self.kf.statePost[2, 0]), float(self.kf.statePost[3, 0])
+
+    @property
+    def measured_velocity(self):
+        """Robust recent image velocity, unaffected by Kalman coasting."""
+        if len(self.history) < 2:
+            return self.velocity
+        diffs = []
+        start = max(1, len(self.history) - 5)
+        for i in range(start, len(self.history)):
+            dt = max(1, self.frame_history[i] - self.frame_history[i - 1])
+            diffs.append(((self.history[i][0] - self.history[i - 1][0]) / dt,
+                          (self.history[i][1] - self.history[i - 1][1]) / dt))
+        return tuple(map(float, np.median(np.float32(diffs), axis=0)))
+
+    def trajectory_prediction(self, frame_idx):
+        """
+        Predict from the measured flight path, not from the last blob alone.
+
+        A Kalman filter is useful for smoothing, but after one bad correction
+        it can be pulled onto foliage and then make that foliage look like the
+        best match on the next frame.  A short robust polynomial fit preserves
+        the arrow's ballistic trend and gives us an independent gate.  Past
+        points have already been warped into the current camera coordinates.
+        """
+        target_frame = int(frame_idx)
+        if len(self.history) < 3:
+            dt = max(0, target_frame - self.last_frame)
+            vx, vy = self.measured_velocity
+            return ((self.last_measurement[0] + vx * dt,
+                     self.last_measurement[1] + vy * dt),
+                    (vx, vy), 0.0)
+
+        count = min(12, len(self.history))
+        frames = np.asarray(self.frame_history[-count:], dtype=np.float64)
+        points = np.asarray(self.history[-count:], dtype=np.float64)
+        origin_frame = frames[-1]
+        times = frames - origin_frame
+        degree = 2 if count >= 6 and frames[-1] - frames[0] >= 5 else 1
+        weights = np.linspace(0.72, 1.0, count)
+        keep = np.ones(count, dtype=bool)
+
+        def fit(mask):
+            return (
+                np.polyfit(times[mask], points[mask, 0], degree,
+                           w=weights[mask]),
+                np.polyfit(times[mask], points[mask, 1], degree,
+                           w=weights[mask]),
+            )
+
+        coeff_x, coeff_y = fit(keep)
+        fitted = np.column_stack((np.polyval(coeff_x, times),
+                                  np.polyval(coeff_y, times)))
+        errors = np.linalg.norm(points - fitted, axis=1)
+        if count >= 7:
+            median = float(np.median(errors))
+            mad = float(np.median(np.abs(errors - median)))
+            cutoff = max(2.0, median + 3.5 * max(mad, 0.5))
+            trimmed = errors <= cutoff
+            if int(trimmed.sum()) >= degree + 3 and not trimmed.all():
+                keep = trimmed
+                coeff_x, coeff_y = fit(keep)
+                fitted = np.column_stack((np.polyval(coeff_x, times[keep]),
+                                          np.polyval(coeff_y, times[keep])))
+                errors = np.linalg.norm(points[keep] - fitted, axis=1)
+
+        t = float(target_frame - origin_frame)
+        pred = (float(np.polyval(coeff_x, t)),
+                float(np.polyval(coeff_y, t)))
+        deriv_x = np.polyder(coeff_x)
+        deriv_y = np.polyder(coeff_y)
+        velocity = (float(np.polyval(deriv_x, t)),
+                    float(np.polyval(deriv_y, t)))
+        rms = float(np.sqrt(np.mean(errors * errors))) if len(errors) else 0.0
+        return pred, velocity, rms
+
+    def measurement_is_flight(self, cand, frame_idx):
+        """Reject nearby background blobs that do not continue the trajectory."""
+        dt = max(1, int(frame_idx) - self.last_frame)
+        dx = (cand.cx - self.last_measurement[0]) / dt
+        dy = (cand.cy - self.last_measurement[1]) / dt
+        speed = float(np.hypot(dx, dy))
+        expected, fitted_velocity, fit_rms = self.trajectory_prediction(frame_idx)
+        vx, vy = fitted_velocity
+        expected_speed = max(float(np.hypot(vx, vy)), 1.0)
+        recent_speed = max(float(np.hypot(*self.measured_velocity)), 1.0)
+        direction = np.float32([vx, vy]) / expected_speed
+        error = np.float32([cand.cx - expected[0], cand.cy - expected[1]])
+        along_error = abs(float(error @ direction))
+        cross_error = abs(float(error[0] * direction[1] -
+                                error[1] * direction[0]))
+        # Centroids shift noticeably as a long motion-blurred shaft shortens;
+        # make the cross-track allowance resolution/speed relative rather than
+        # a fixed handful of pixels. Signal and area gates in the caller keep
+        # this wider physical corridor from admitting isolated specks.
+        base = max(2.0, 0.26 * max(self.peak_speed, expected_speed))
+        along_limit = max(2.0 * base, 0.60 * expected_speed * dt,
+                          2.8 * fit_rms + base)
+        cross_limit = max(base, 0.24 * expected_speed * dt,
+                          2.0 * fit_rms + 0.5 * base)
+
+        # Some phone exports duplicate/interpolate frames.  On those frames a
+        # strongly moving arrow can have a nearly stationary centroid and an
+        # unstable contour angle.  Admit at most two such holds near the fitted
+        # path; Track.correct() counts them so a genuinely landed object still
+        # transitions into impact search.
+        slow_hold = (
+            self.allow_frame_holds and self.slow_hits < 2 and
+            speed <= 0.30 * max(self.peak_speed, expected_speed) and
+            np.hypot(*error) <= max(1.25 * base,
+                                    0.45 * expected_speed * dt + base) and
+            getattr(cand, "motion_fraction", 0.0) >= 0.08
+        )
+        if slow_hold:
+            # A duplicated/interpolated frame trails the ballistic prediction
+            # mostly across its instantaneous tangent.  It has already passed
+            # the tighter radial and pair-motion checks above, so use that
+            # radial allowance for both corridor axes instead of rejecting the
+            # real shaft on the ordinary cross-track bound.
+            hold_limit = max(1.25 * base,
+                             0.45 * expected_speed * dt + base)
+            along_limit = max(along_limit, hold_limit)
+            cross_limit = max(cross_limit, hold_limit)
+
+        # A real arrow can slow sharply in the final few frames.  Permit that,
+        # while requiring its displacement to remain inside the independently
+        # fitted path corridor below.
+        if speed < max(1.5, 0.07 * self.peak_speed) and not slow_hold:
+            return False
+        if speed > 2.4 * max(recent_speed, expected_speed,
+                             self.peak_speed * 0.5):
+            return False
+        if speed > 0.0 and expected_speed > 1.0:
+            direction_error = abs((
+                np.degrees(np.arctan2(dy, dx)) -
+                np.degrees(np.arctan2(vy, vx)) + 180.0
+            ) % 360.0 - 180.0)
+            if direction_error > 45.0 and not slow_hold:
+                return False
+        if along_error > along_limit or cross_error > cross_limit:
+            return False
+
+        if cand.aspect >= 1.35:
+            direction_angle = float(np.degrees(np.arctan2(vy, vx)))
+            if (angle_difference(cand.angle, direction_angle) > 82.0 and
+                    not slow_hold):
+                return False
+        return True
+
+    def begin_impact_search(self, frame_idx):
+        if not self.impact_search:
+            self.impact_search = True
+            self.impact_start_frame = int(frame_idx)
+            self.impact_residuals.clear()
+
+    def add_impact_residual(self, residual):
+        self.impact_residuals.append(residual.copy())
+
+    def persistent_impact(self, threshold, params, frame_shape):
+        """Find a stable new shaft/change in a forward trajectory corridor."""
+        if len(self.impact_residuals) < 5 or not self.tip_history:
+            return None
+        persistent = np.median(
+            np.stack(tuple(self.impact_residuals), axis=0), axis=0
+        ).astype(np.uint8)
+        detect = dict(params)
+        detect["thresh"] = max(10, int(threshold))
+        detect["min_area"] = max(2, int(params["min_area"] * 0.08))
+        detect["max_area"] = max(params["max_area"], int(params["max_area"] * 2))
+        detect["min_aspect"] = 10
+        detect["max_aspect"] = max(200, params["max_aspect"])
+
+        origin = np.float32(self.tip_history[-1])
+        vx, vy = self.measured_velocity
+        speed = float(np.hypot(vx, vy))
+        if speed < 1.0:
+            return None
+        direction = np.float32([vx, vy]) / speed
+        # A landing must be close to the one-frame continuation of the last
+        # measured tip.  A very long corridor makes unrelated persistent
+        # foliage/backstop texture look plausible and moves the reported point
+        # well beyond the last visible arrow.
+        forward = max(0.65 * params["search_px"], speed * 2.0)
+        width = max(6.0, 0.22 * params["search_px"])
+
+        end = origin + direction * forward
+        corridor = np.zeros(frame_shape[:2], np.uint8)
+        cv2.line(corridor, tuple(np.int32(origin)), tuple(np.int32(end)),
+                 255, max(3, int(round(2.0 * width))))
+        persistent = cv2.bitwise_and(persistent, corridor)
+        candidates, _ = find_candidates(persistent, detect)
+        if not candidates:
+            return None
+
+        direction_angle = float(np.degrees(np.arctan2(vy, vx)))
+        expected = origin + direction * (0.35 * speed)
+        scored = []
+        for cand in candidates:
+            delta = np.float32([cand.cx, cand.cy]) - origin
+            along = float(delta @ direction)
+            perpendicular = abs(float(delta[0] * direction[1] -
+                                      delta[1] * direction[0]))
+            if not -0.25 * width <= along <= forward or perpendicular > width:
+                continue
+            axis_error = angle_difference(cand.angle, direction_angle)
+            # Call an impact "persistent" only when the median residual still
+            # contains a shaft-like object aligned with the incoming flight.
+            # Round target texture is common and must not override the last
+            # measured arrow point with false confidence.
+            if cand.aspect < 1.6 or axis_error > 35.0:
+                continue
+            expected_error = float(np.hypot(cand.cx - expected[0],
+                                            cand.cy - expected[1]))
+            if expected_error > max(0.45 * params["search_px"], 1.8 * speed):
+                continue
+            score = (expected_error + perpendicular + 0.45 * axis_error
+                     - 0.10 * cand.strength)
+            scored.append((score, cand))
+        if not scored:
+            return None
+        cand = min(scored, key=lambda item: item[0])[1]
+        return tuple(map(float, cand.tip((vx, vy))))
+
+    def apply_affine(self, matrix):
+        """Keep state/history attached to the world while the camera moves."""
+        linear = matrix[:, :2].astype(np.float32)
+        translation = matrix[:, 2].astype(np.float32)
+        for attr in ("statePost", "statePre"):
+            state = getattr(self.kf, attr)
+            if state is None or state.shape != (4, 1):
+                continue
+            state[:2, 0] = linear @ state[:2, 0] + translation
+            state[2:, 0] = linear @ state[2:, 0]
+
+        def warp_points(points):
+            if not points:
+                return []
+            arr = np.float32(points).reshape(-1, 1, 2)
+            return [tuple(map(float, p)) for p in
+                    cv2.transform(arr, matrix).reshape(-1, 2)]
+
+        self.history = warp_points(self.history)
+        self.tip_history = warp_points(self.tip_history)
+        self.last_measurement = self.history[-1]
+        if self.impact_residuals:
+            self.impact_residuals = deque(
+                (cv2.warpAffine(mask, matrix, (mask.shape[1], mask.shape[0]),
+                                flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT)
+                 for mask in self.impact_residuals),
+                maxlen=self.impact_residuals.maxlen,
+            )
+        if self.last_box is not None:
+            x, y, w, h = self.last_box
+            corners = np.float32([
+                [x, y], [x + w, y], [x + w, y + h], [x, y + h],
+            ]).reshape(-1, 1, 2)
+            corners = cv2.transform(corners, matrix).reshape(-1, 2)
+            lo = np.floor(corners.min(axis=0)).astype(int)
+            hi = np.ceil(corners.max(axis=0)).astype(int)
+            self.last_box = (int(lo[0]), int(lo[1]), max(1, int(hi[0] - lo[0])),
+                             max(1, int(hi[1] - lo[1])))
+
+
+class ShotResult:
+    """A completed trajectory and a persistent or explicitly estimated impact."""
+
+    __slots__ = (
+        "shot_id", "start_frame", "last_visible_frame", "impact_frame",
+        "confirmed_frame", "end_frame", "history", "landing",
+        "report_landing", "confidence", "scene",
+    )
+
+    def __init__(self, shot_id, track, end_frame, frame_shape, persistent, scene,
+                 landing=None):
+        self.shot_id = int(shot_id)
+        self.start_frame = int(track.start_frame)
+        self.last_visible_frame = int(track.last_frame)
+        self.impact_frame = min(int(end_frame), self.last_visible_frame + 1)
+        self.confirmed_frame = int(end_frame)
+        # Kept as an alias for older callers; it now means the estimated
+        # impact frame instead of the later persistence timeout.
+        self.end_frame = self.impact_frame
+        self.history = list(track.history)
+        h, w = frame_shape[:2]
+        if landing is not None:
+            landing = np.float32(landing)
+            self.confidence = "persistent"
+        elif persistent and track.stationary_hits:
+            count = min(track.stationary_hits + 1, len(track.tip_history))
+            landing = np.median(np.float32(track.tip_history[-count:]), axis=0)
+            self.confidence = "persistent"
+        else:
+            tip = np.float32(track.tip_history[-1])
+            vx, vy = track.measured_velocity
+            lead = 0.0 if track.last_was_recovery else 0.5
+            landing = tip + lead * np.float32([vx, vy])
+            self.confidence = "estimated"
+        self.landing = (
+            float(np.clip(landing[0], 0, w - 1)),
+            float(np.clip(landing[1], 0, h - 1)),
+        )
+        # Drawing coordinates follow later camera stabilisation transforms;
+        # report coordinates stay in the frame where the impact happened.
+        self.report_landing = self.landing
+        self.scene = int(scene)
+
+    def apply_affine(self, matrix):
+        points = np.float32(self.history + [self.landing]).reshape(-1, 1, 2)
+        points = cv2.transform(points, matrix).reshape(-1, 2)
+        self.history = [tuple(map(float, p)) for p in points[:-1]]
+        self.landing = tuple(map(float, points[-1]))
+
+    def as_dict(self, frame_shape, fps, scale=1.0):
+        h, w = frame_shape[:2]
+        source = [self.report_landing[0] / scale,
+                  self.report_landing[1] / scale]
+
+        def seconds(frame):
+            return round(max(0, frame - 1) / fps, 4)
+
+        return {
+            "shot": self.shot_id,
+            "start_frame": self.start_frame,
+            "end_frame": self.end_frame,
+            "last_visible_frame": self.last_visible_frame,
+            "impact_frame": self.impact_frame,
+            "confirmed_frame": self.confirmed_frame,
+            "start_seconds": seconds(self.start_frame),
+            "end_seconds": seconds(self.end_frame),
+            "last_visible_seconds": seconds(self.last_visible_frame),
+            "impact_seconds": seconds(self.impact_frame),
+            "confirmed_seconds": seconds(self.confirmed_frame),
+            "landing_px": [round(source[0], 2), round(source[1], 2)],
+            "landing_source_px": [round(source[0], 2), round(source[1], 2)],
+            "landing_working_px": [round(self.report_landing[0], 2),
+                                    round(self.report_landing[1], 2)],
+            "landing_normalized": [round(self.report_landing[0] / w, 6),
+                                   round(self.report_landing[1] / h, 6)],
+            "confidence": self.confidence,
+            "visible_points": len(self.history),
+            "scene": self.scene,
+        }
+
+
+def rank_candidates(candidates, track, params, pred):
+    """Return plausible blobs in best-to-worst trajectory order."""
+    if not candidates:
+        return []
+
+    if track is None or pred is None:
+        return sorted(
+            candidates,
+            key=lambda cand: cand.strength * np.sqrt(max(cand.area, 1.0)) *
+                             min(cand.aspect, 6.0),
+            reverse=True,
+        )
+
+    px, py = pred
+    _, fitted_velocity, _ = track.trajectory_prediction(track.last_frame + 1)
+    vx, vy = fitted_velocity
+    speed = float(np.hypot(vx, vy))
+    direction = float(np.degrees(np.arctan2(vy, vx))) if speed > 1.0 else None
+    gate = max(0.48 * float(params["search_px"]), 0.75 * speed + 6.0)
+    gate *= 1.0 + 0.35 * track.misses
+    scored = []
+    for cand in candidates:
+        distance = float(np.hypot(cand.cx - px, cand.cy - py))
+        if distance > gate:
+            continue
+        size_penalty = 0.0
+        if track.last_box is not None:
+            previous_area = max(track.last_box[2] * track.last_box[3], 1)
+            current_area = max(cand.box[2] * cand.box[3], 1)
+            size_penalty = (abs(np.log(current_area / previous_area)) *
+                            min(14.0, gate * 0.16))
+        angle_penalty = 0.0
+        if direction is not None and cand.aspect >= 1.35:
+            axis_error = angle_difference(cand.angle, direction)
+            if axis_error > 82.0 and track.stationary_hits == 0:
+                continue
+            angle_penalty = axis_error * 0.18
+        strength_bonus = min(cand.strength, 255.0) * 0.015
+        scored.append((distance + size_penalty + angle_penalty - strength_bonus,
+                       cand))
+    scored.sort(key=lambda item: item[0])
+    return [cand for _, cand in scored]
+
+
+def pick_best(candidates, track, params, pred):
+    """Backward-compatible single best-candidate helper."""
+    ranked = rank_candidates(candidates, track, params, pred)
+    return ranked[0] if ranked else None
+
+
+def candidate_continues_flight(track, candidate, frame_idx):
+    """Apply signal, dropout and physical gates for a locked track."""
+    if track.misses > 3:
+        return False
+    if track.misses and track.recovery_count >= track.max_recoveries:
+        return False
+    ratio = 1.50 if track.misses else 1.38
+    signal_floor = max(
+        candidate.threshold + (8.0 if track.misses else 3.0),
+        ratio * max(candidate.threshold, 1),
+    )
+    pairwise_motion = (
+        getattr(candidate, "motion_fraction", 0.0) >= 0.08 and
+        getattr(candidate, "motion_strength", 0.0) >= max(
+            14.0, 0.90 * max(candidate.threshold, 1)
+        )
+    )
+    return ((candidate.strength >= signal_floor or pairwise_motion) and
+            track.measurement_is_flight(candidate, frame_idx))
+
+
+# --------------------------------------------------------------------------
+# Display
+# --------------------------------------------------------------------------
+def to_bgr(img):
+    return img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+
+
+def panel_scale(width, panel_w):
+    """
+    Overlays are drawn at full frame resolution and only then shrunk to the
+    panel width for display. On a 4K frame that shrink is several times, so a
+    2px box arrives sub-pixel and disappears. Multiply every stroke and glyph
+    by this factor and the overlay looks the same at any resolution.
+    """
+    return max(1.0, width / float(panel_w))
+
+
+def label(img, text, colour=(255, 255, 255), sc=1.0):
+    cv2.rectangle(img, (0, 0), (img.shape[1], int(30 * sc)), (0, 0, 0), -1)
+    cv2.putText(img, text, (int(10 * sc), int(21 * sc)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, colour,
+                max(1, int(1.5 * sc)), cv2.LINE_AA)
+    return img
+
+
+def draw_marks(img, track, cand, roi, locked, streak_line, sc,
+               completed=(), scene=0):
+    """
+    Tracking marks: search ROI, flight trail, detection box, streak fit.
+
+    Drawn on every panel. Seeing the same box over the diff and over the
+    original is what tells you at a glance whether a detection is the arrow
+    or a stabilisation artifact.
+    """
+    th = max(2, int(round(3 * sc)))     # stroke that survives the downscale
+
+    for shot in completed:
+        if shot.scene != scene:
+            continue
+        if len(shot.history) > 1:
+            cv2.polylines(img, [np.int32(shot.history)], False,
+                          (150, 100, 50), max(1, th // 2), cv2.LINE_AA)
+        lx, ly = map(int, shot.landing)
+        radius = max(8, int(11 * sc))
+        colour = ((40, 40, 255) if shot.confidence == "persistent"
+                  else (0, 140, 255))
+        cv2.circle(img, (lx, ly), radius + max(2, th), (0, 0, 0), th)
+        cv2.circle(img, (lx, ly), radius, colour, th)
+        cv2.line(img, (lx - radius, ly), (lx + radius, ly), colour, th)
+        cv2.line(img, (lx, ly - radius), (lx, ly + radius), colour, th)
+        cv2.putText(img, f"LANDING {shot.shot_id}",
+                    (lx + radius + int(5 * sc), ly - radius),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, (0, 0, 0),
+                    max(3, int(5 * sc)), cv2.LINE_AA)
+        cv2.putText(img, f"LANDING {shot.shot_id}",
+                    (lx + radius + int(5 * sc), ly - radius),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, colour,
+                    max(1, int(1.7 * sc)), cv2.LINE_AA)
+
+    if roi is not None:
+        x, y, w, h = roi
+        cv2.rectangle(img, (x, y), (x + w, y + h),
+                      (0, 200, 255), max(1, th // 2))
+
+    if track is not None and len(track.history) > 1:
+        cv2.polylines(img, [np.int32(track.history)], False,
+                      (0, 180, 255), th, cv2.LINE_AA)
+        if track.tip_history:
+            tx, ty = map(int, track.tip_history[-1])
+            cv2.circle(img, (tx, ty), max(4, int(5 * sc)),
+                       (255, 80, 255), -1, cv2.LINE_AA)
+
+    if streak_line is not None:
+        x1, y1, x2, y2 = streak_line
+        cv2.line(img, (x1, y1), (x2, y2), (255, 120, 255), th, cv2.LINE_AA)
+
+    if cand is not None:
+        x, y, w, h = cand.box
+        pad = int(10 * sc)
+        x0, y0, x1, y1 = x - pad, y - pad, x + w + pad, y + h + pad
+        # An arrow blob can be tiny; never let its marker shrink below
+        # something the eye can actually pick out of foliage.
+        floor = int(40 * sc)
+        if x1 - x0 < floor:
+            c = (x0 + x1) // 2
+            x0, x1 = c - floor // 2, c + floor // 2
+        if y1 - y0 < floor:
+            c = (y0 + y1) // 2
+            y0, y1 = c - floor // 2, c + floor // 2
+
+        colour = (0, 255, 0) if locked else (0, 255, 255)
+        # Black backing first, so the box reads against bright foliage too.
+        cv2.rectangle(img, (x0, y0), (x1, y1), (0, 0, 0), th + max(2, int(3 * sc)))
+        cv2.rectangle(img, (x0, y0), (x1, y1), colour, th)
+
+        txt = f"{cand.length:.0f}px  {cand.angle:+.0f}deg"
+        org = (x0, y0 - int(12 * sc))
+        cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6 * sc,
+                    (0, 0, 0), max(3, int(5 * sc)), cv2.LINE_AA)
+        cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6 * sc,
+                    colour, max(1, int(1.7 * sc)), cv2.LINE_AA)
+    return img
+
+
+class Slider:
+    """One control in the rail. `track` is its hit box, filled in by draw()."""
+
+    __slots__ = ("key", "label", "lo", "hi", "value", "track")
+
+    def __init__(self, key, label, lo, hi, value):
+        self.key, self.label = key, label
+        self.lo, self.hi = lo, hi
+        self.value = int(value)
+        self.track = None
+
+    def set_from_x(self, x):
+        if self.track is None:
+            return
+        x0, _, x1, _ = self.track
+        t = 0.0 if x1 <= x0 else min(1.0, max(0.0, (x - x0) / float(x1 - x0)))
+        self.value = int(round(self.lo + t * (self.hi - self.lo)))
+
+
+class ControlRail:
+    """
+    The control column down the right edge of the window.
+
+    OpenCV's highgui pins its own trackbars to the top of the window and gives
+    no way to move them, so these sliders are drawn into the image and driven
+    by a mouse callback instead. Every readout lives here too, which leaves
+    the video panels carrying nothing but the tracking marks.
+    """
+
+    def __init__(self, specs, params, speed=100, width=RAIL_W):
+        self.width = width
+        self.origin_x = 0          # x where the rail starts in the composite
+        self.sliders = [Slider(k, k, 0, hi, params[k]) for k, hi in specs]
+        self.sliders.append(Slider("speed", "speed %", 5, 200, speed))
+        self.dragging = None
+
+    def value(self, key):
+        for s in self.sliders:
+            if s.key == key:
+                return s.value
+        raise KeyError(key)
+
+    # -- interaction -------------------------------------------------------
+    def on_mouse(self, event, x, y, flags, _param=None):
+        rx = x - self.origin_x
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if rx < 0:
+                return
+            for s in self.sliders:
+                if s.track is None:
+                    continue
+                x0, y0, x1, y1 = s.track
+                if x0 - 12 <= rx <= x1 + 12 and y0 <= y <= y1:
+                    self.dragging = s
+                    s.set_from_x(rx)
+                    return
+        elif event == cv2.EVENT_MOUSEMOVE and self.dragging is not None:
+            if flags & cv2.EVENT_FLAG_LBUTTON:
+                self.dragging.set_from_x(rx)
+            else:
+                self.dragging = None
+        elif event == cv2.EVENT_LBUTTONUP:
+            self.dragging = None
+
+    # -- rendering ---------------------------------------------------------
+    def _row(self, img, s, y, pad):
+        w = self.width - 2 * pad
+        cv2.putText(img, s.label, (pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44,
+                    (200, 200, 200), 1, cv2.LINE_AA)
+        val = str(s.value)
+        (tw, _), _ = cv2.getTextSize(val, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+        cv2.putText(img, val, (pad + w - tw, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.44, (0, 220, 255), 1, cv2.LINE_AA)
+        ty = y + 13
+        x0, x1 = pad, pad + w
+        cv2.rectangle(img, (x0, ty), (x1, ty + 6), (62, 62, 62), -1)
+        span = float(s.hi - s.lo) or 1.0
+        kx = int(x0 + (s.value - s.lo) / span * (x1 - x0))
+        cv2.rectangle(img, (x0, ty), (kx, ty + 6), (0, 140, 190), -1)
+        cv2.circle(img, (kx, ty + 3), 7, (0, 220, 255), -1)
+        cv2.circle(img, (kx, ty + 3), 7, (25, 25, 25), 1)
+        s.track = (x0, ty - 9, x1, ty + 15)
+        return ty + 32
+
+    def draw(self, height, mode, track, frame_idx, fps, locked, shot_count=0):
+        img = np.full((height, self.width, 3), 26, np.uint8)
+        pad, y = 16, 32
+
+        def line(yy):
+            cv2.line(img, (pad, yy), (self.width - pad, yy), (70, 70, 70), 1)
+
+        def text(t, yy, colour=(225, 225, 225), sc=0.46, th=1):
+            cv2.putText(img, t, (pad, yy), cv2.FONT_HERSHEY_SIMPLEX, sc,
+                        colour, th, cv2.LINE_AA)
+
+        text("TRACKER", y, (255, 255, 255), 0.62, 2); y += 26
+        line(y); y += 26
+        text(f"MODE  {mode}", y, (80, 255, 80) if locked else (0, 220, 255),
+             0.5); y += 26
+        if track is not None:
+            vx, vy = track.velocity
+            text(f"v  {np.hypot(vx, vy):.1f} px/frame", y, (0, 220, 255)); y += 19
+            text(f"   ({vx:+.1f}, {vy:+.1f})", y, (150, 150, 150), 0.4); y += 24
+        else:
+            text("v  --", y, (120, 120, 120)); y += 43
+        text(f"frame {frame_idx}", y, (170, 170, 170), 0.42); y += 17
+        text(f"shots {shot_count}", y, (170, 170, 170), 0.42); y += 17
+        text(f"{fps:.1f} fps processing", y, (170, 170, 170), 0.42); y += 24
+        line(y); y += 28
+
+        for s in self.sliders:
+            y = self._row(img, s, y, pad)
+
+        y += 6
+        line(y); y += 24
+        for key, what in (("space", "pause"), (".", "step frame"),
+                          ("r", "restart"), ("c", "lock on"),
+                          ("d", "cancel lock"), ("a", "manual ROI"),
+                          ("s", "save frame"), ("q", "quit")):
+            if y > height - 12:
+                break
+            cv2.putText(img, key, (pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44,
+                        (0, 220, 255), 1, cv2.LINE_AA)
+            cv2.putText(img, what, (pad + 62, y), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.44, (185, 185, 185), 1, cv2.LINE_AA)
+            y += 21
+        return img
+
+
+def compose(original, gray_prev, diff_vis, gray_cur, gain, panel_w,
+            mark=None, rail=None, rail_info=None):
+    """Stack the four views into a 2x2 grid, with the control rail beside it."""
+    sc = panel_scale(original.shape[1], panel_w)
+    views = [
+        (original,  "1. original + overlay", (80, 255, 80)),
+        (gray_prev, "2. stabilised background", (255, 255, 255)),
+        (diff_vis,  f"3. background residual, {gain}x", (80, 200, 255)),
+        (gray_cur,  "4. grayscale, frame N", (255, 255, 255)),
+    ]
+    scaled = []
+    for img, text, colour in views:
+        pan = to_bgr(img).copy()
+        if mark is not None:
+            mark(pan)
+        label(pan, text, colour, sc)
+        h, w = pan.shape[:2]
+        scaled.append(cv2.resize(pan, (panel_w, int(h * panel_w / w))))
+    grid = np.vstack([np.hstack(scaled[:2]), np.hstack(scaled[2:])])
+    if rail is None:
+        return grid
+    rail.origin_x = grid.shape[1]
+    return np.hstack([grid, rail.draw(grid.shape[0], **rail_info)])
+
+
+def composite_to_frame_roi(sel, frame_shape, panel_w):
+    """
+    Convert a selectROI box drawn on the 2x2 composite into frame coordinates.
+
+    All four panels show the same geometry at the same scale, so only the
+    offset within whichever panel the drag started in matters -- which panel
+    it was does not. Selections that run past a panel edge are trimmed, and
+    the result is clamped to the frame so the ROI slice can never go
+    out of bounds.
+    """
+    fh, fw = frame_shape[:2]
+    panel_h = max(int(fh * panel_w / fw), 1)
+    sx, sy, sw, sh = (int(v) for v in sel)
+    if sw <= 0 or sh <= 0:
+        return None
+    if sx >= 2 * panel_w:          # dragged in the control rail, not a panel
+        return None
+
+    sx %= panel_w
+    sy %= panel_h
+    sw = min(sw, panel_w - sx)
+    sh = min(sh, panel_h - sy)
+    if sw <= 0 or sh <= 0:
+        return None
+
+    scale = fw / float(panel_w)
+    x = max(0, min(int(sx * scale), fw - 1))
+    y = max(0, min(int(sy * scale), fh - 1))
+    w = max(1, min(int(sw * scale), fw - x))
+    h = max(1, min(int(sh * scale), fh - y))
+    return (x, y, w, h)
+
+
+def streak_direction(mask, box):
+    """
+    Fit a line through the blur streak.
+
+    A fast arrow smears across the sensor during exposure. That smear is not a
+    defect -- it encodes the flight direction within a SINGLE frame, and its
+    length divided by exposure time gives a velocity estimate. This is why
+    frame differencing beats a detector here: the thing that breaks YOLO
+    (motion blur) is the measurement you actually want.
+    """
+    x, y, w, h = box
+    pad = 10
+    y0, y1 = max(0, y - pad), min(mask.shape[0], y + h + pad)
+    x0, x1 = max(0, x - pad), min(mask.shape[1], x + w + pad)
+    patch = mask[y0:y1, x0:x1]
+    if patch.size == 0:
+        return None
+
+    lines = cv2.HoughLinesP(patch, 1, np.pi / 180, threshold=12,
+                            minLineLength=max(8, int(0.6 * max(w, h))),
+                            maxLineGap=4)
+    if lines is None:
+        return None
+    # HoughLinesP returns (N, 1, 4) on OpenCV 4.x and (N, 4) on 5.x.
+    lx1, ly1, lx2, ly2 = max(
+        np.asarray(lines).reshape(-1, 4),
+        key=lambda l: np.hypot(l[2] - l[0], l[3] - l[1]),
+    )
+    return (lx1 + x0, ly1 + y0, lx2 + x0, ly2 + y0)
+
+
+def credible_flight(track, min_speed):
+    """Enough measured evidence to emit a shot instead of a false landing."""
+    # Three observations are enough to acquire, but not enough to report a
+    # shot. Broadcast cuts and fast hand motion can make a short linear burst;
+    # a real flight in the supplied footage stays visible substantially longer.
+    if track is None or len(track.history) < 7:
+        return False
+    first, last = track.history[0], track.history[-1]
+    elapsed = max(1, track.frame_history[-1] - track.frame_history[0])
+    net_speed = np.hypot(last[0] - first[0], last[1] - first[1]) / elapsed
+    return track.peak_speed >= min_speed and net_speed >= 0.35 * min_speed
+
+
+# --------------------------------------------------------------------------
+# Main loop
+# --------------------------------------------------------------------------
+def _parse_roi(value, scale, shape):
+    if not value:
+        return None
+    try:
+        values = [float(v.strip()) for v in value.split(",")]
+    except ValueError as exc:
+        raise SystemExit("--roi must be x,y,width,height") from exc
+    if len(values) != 4:
+        raise SystemExit("--roi must be x,y,width,height")
+    x, y, w, h = (int(round(v * scale)) for v in values)
+    fh, fw = shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(fw, x + w), min(fh, y + h)
+    if x1 <= x0 or y1 <= y0:
+        raise SystemExit("--roi does not overlap the video frame")
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _intersect_rois(first, second):
+    if first is None:
+        return second
+    if second is None:
+        return first
+    ax, ay, aw, ah = first
+    bx, by, bw, bh = second
+    x0, y0 = max(ax, bx), max(ay, by)
+    x1, y1 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    # ``None`` means unbounded everywhere else in the detector.  Preserve an
+    # explicit empty ROI when two valid regions do not overlap.
+    if x1 <= x0 or y1 <= y0:
+        return (x0, y0, 0, 0)
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _transform_roi(roi, matrix, frame_shape):
+    """Transform all four ROI corners and clip the result to a frame."""
+    if roi is None:
+        return None
+    x, y, w, h = roi
+    corners = np.float32([
+        [x, y], [x + w, y], [x + w, y + h], [x, y + h],
+    ]).reshape(-1, 1, 2)
+    corners = cv2.transform(corners, matrix).reshape(-1, 2)
+    fh, fw = frame_shape[:2]
+    lo = np.floor(corners.min(axis=0)).astype(int)
+    hi = np.ceil(corners.max(axis=0)).astype(int)
+    x0, y0 = max(0, int(lo[0])), max(0, int(lo[1]))
+    x1, y1 = min(fw, int(hi[0])), min(fh, int(hi[1]))
+    if x1 <= x0 or y1 <= y0:
+        return (x0, y0, 0, 0)
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Track fast arrows and retain their landing/impact point."
+    )
+    ap.add_argument("--source", default="0",
+                    help="video file path, or a camera index like 0")
+    ap.add_argument("--gain", type=int, default=5,
+                    help="brightness multiplier for the residual panel")
+    ap.add_argument("--no-stabilise", action="store_true",
+                    help="skip camera-shake compensation (tripod footage)")
+    ap.add_argument("--scale", type=float, default=1.0,
+                    help="resize frames before processing; e.g. 0.5 is ~4x faster")
+    ap.add_argument("--panel-w", type=int, default=PANEL_W,
+                    help=f"width of each display panel (default {PANEL_W})")
+    ap.add_argument("--max-h", type=int, default=0,
+                    help="shrink display to at most this height")
+    ap.add_argument("--speed", type=float, default=1.0,
+                    help="interactive playback speed; detection still sees every frame")
+    ap.add_argument("--outdir", default="captures")
+    ap.add_argument("--roi", default=None,
+                    help="optional source-pixel flight/target ROI: x,y,width,height")
+    ap.add_argument("--headless", action="store_true",
+                    help="process without opening a window and print JSON results")
+    ap.add_argument("--output", default=None,
+                    help="optional annotated video path (uses working resolution)")
+    ap.add_argument("--report", default=None,
+                    help="optional JSON report path")
+    ap.add_argument("--max-frames", type=int, default=0,
+                    help="stop after this many frames (0 processes the full source)")
+    ap.add_argument("--verbose", action="store_true",
+                    help="print per-frame tracking diagnostics")
+    args = ap.parse_args()
+
+    if args.scale <= 0:
+        raise SystemExit("--scale must be greater than zero")
+    src = int(args.source) if args.source.isdigit() else args.source
+    is_file = not isinstance(src, int)
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        raise SystemExit(f"could not open source: {args.source}")
+
+    ok, probe = cap.read()
+    if not ok:
+        raise SystemExit(f"no frames could be read from: {args.source}")
+    source_size = [int(probe.shape[1]), int(probe.shape[0])]
+    if args.scale != 1.0:
+        probe = cv2.resize(probe, None, fx=args.scale, fy=args.scale,
+                           interpolation=cv2.INTER_AREA)
+    if is_file:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+    src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if not 1.0 <= src_fps <= 1000.0:
+        src_fps = 30.0
+
+    base_gray = cv2.cvtColor(probe, cv2.COLOR_BGR2GRAY)
+    cx0, cy0, cx1, cy1 = content_bounds(base_gray)
+    res = np.hypot(cx1 - cx0, cy1 - cy0) / REF_DIAG
+    params = dict(DEFAULTS)
+    params["min_area"] = max(3, int(params["min_area"] * res * res))
+    params["max_area"] = max(16, int(params["max_area"] * res * res))
+    params["search_px"] = max(10, int(params["search_px"] * res))
+    params["blur"] = max(3, int(round(params["blur"] * res)) | 1)
+    min_flight_speed = max(2.0, 15.0 * res * 60.0 / src_fps)
+
+    border = max(2, int(BORDER_PX * res))
+
+    def valid_bounds_for(gray_image):
+        bx0, by0, bx1, by1 = content_bounds(gray_image)
+        return (
+            min(bx0 + border, bx1 - 1), min(by0 + border, by1 - 1),
+            max(bx1 - border, bx0 + border + 1),
+            max(by1 - border, by0 + border + 1),
+        )
+
+    valid_bounds = valid_bounds_for(base_gray)
+    roi = _parse_roi(args.roi, args.scale, probe.shape)
+    initial_roi = roi
+    print(f"source {probe.shape[1]}x{probe.shape[0]} at {src_fps:.3f}fps  "
+          f"min_area={params['min_area']} max_area={params['max_area']} "
+          f"min_speed={min_flight_speed:.1f}px/frame "
+          f"search={params['search_px']}px")
+
+    panel_w = max(120, int(args.panel_w))
+    ph, pw = probe.shape[:2]
+    if args.max_h > 0:
+        total_h = 2 * int(ph * panel_w / pw)
+        if total_h > args.max_h:
+            panel_w = max(120, int(panel_w * args.max_h / float(total_h)))
+    grid_h = 2 * int(ph * panel_w / pw)
+
+    Path(args.outdir).mkdir(parents=True, exist_ok=True)
+    rail = None
+    win = "tracker"
+    if not args.headless:
+        rail = ControlRail(
+            TRACKBARS, params,
+            speed=int(max(5, min(200, round(args.speed * 100)))),
+        )
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win, 2 * panel_w + RAIL_W, grid_h)
+        cv2.setMouseCallback(win, rail.on_mouse)
+
+    writer = None
+    if args.output:
+        output_path = Path(args.output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        writer = cv2.VideoWriter(
+            str(output_path), cv2.VideoWriter_fourcc(*"mp4v"), src_fps,
+            (probe.shape[1], probe.shape[0]),
+        )
+        if not writer.isOpened():
+            raise SystemExit(f"could not create output video: {args.output}")
+
+    stabiliser = Stabiliser(max_corners=300)
+    acquirer = TrajectoryAcquirer()
+    prev_gray = None
+    background = None
+    track = None
+    completed = []
+    scene = 0
+    locked = False
+    manual_mode = roi is not None
+    paused = False
+    step = False
+    ended = False
+    cooldown = 0
+    acquisition_ready_frame = max(5, int(round(0.15 * src_fps)))
+    frame_idx = 0
+    wait_ms = 1
+    composite = None
+    best = None
+    line = None
+    full_mask = np.zeros(probe.shape[:2], np.uint8)
+    t0 = time.time()
+
+    while True:
+        processed_frame = False
+        if (not paused or step) and not ended:
+            step = False
+            ok, frame = cap.read()
+            if not ok:
+                if track is not None and credible_flight(track, min_flight_speed):
+                    shot = ShotResult(len(completed) + 1, track, frame_idx,
+                                      probe.shape, False, scene)
+                    completed.append(shot)
+                    print(f"shot {shot.shot_id}: estimated landing "
+                          f"({shot.landing[0]:.1f}, {shot.landing[1]:.1f})")
+                track = None
+                if args.headless or not is_file:
+                    break
+                ended, paused = True, True
+            else:
+                processed_frame = True
+                if args.scale != 1.0:
+                    frame = cv2.resize(frame, None, fx=args.scale, fy=args.scale,
+                                       interpolation=cv2.INTER_AREA)
+                frame_idx += 1
+                frame_start = time.time()
+                if rail is not None:
+                    for key, _ in TRACKBARS:
+                        params[key] = rail.value(key)
+                blur = max(1, params["blur"] | 1)
+                gray = cv2.GaussianBlur(
+                    cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (blur, blur), 0
+                )
+
+                if prev_gray is None:
+                    prev_gray = gray
+                    background = gray.astype(np.float32)
+                    aligned = gray
+                    residual = np.zeros_like(gray)
+                    best, line = None, None
+                    full_mask = np.zeros_like(gray)
+                else:
+                    matrix, quality = None, None
+                    if not args.no_stabilise:
+                        matrix, quality = stabiliser.estimate(prev_gray, gray)
+
+                    if matrix is not None:
+                        aligned = stabiliser.warp(prev_gray, matrix, gray.shape)
+                        background = stabiliser.warp(background, matrix, gray.shape)
+                        acquirer.transform(matrix)
+                        if track is not None:
+                            track.apply_affine(matrix)
+                        for shot in completed:
+                            if shot.scene == scene:
+                                shot.apply_affine(matrix)
+                        if roi is not None:
+                            roi = _transform_roi(roi, matrix, gray.shape)
+                    else:
+                        aligned = prev_gray
+
+                    pair_diff = cv2.absdiff(aligned, gray)
+                    bg_u8 = np.clip(background, 0, 255).astype(np.uint8)
+                    residual = cv2.absdiff(bg_u8, gray)
+                    keep = np.zeros_like(residual)
+                    vx0, vy0, vx1, vy1 = valid_bounds
+                    keep[vy0:vy1, vx0:vx1] = residual[vy0:vy1, vx0:vx1]
+                    residual = keep
+
+                    adaptive = adaptive_diff_threshold(
+                        residual, valid_bounds, params["thresh"]
+                    )
+                    valid_pair = pair_diff[vy0:vy1, vx0:vx1]
+                    disturbance_level = max(22, adaptive)
+                    changed_fraction = (float(np.mean(valid_pair > disturbance_level))
+                                        if valid_pair.size else 1.0)
+                    alignment_failed = (not args.no_stabilise and matrix is None)
+                    hard_cut = (changed_fraction > 0.18 or
+                                (alignment_failed and changed_fraction > 0.055))
+                    disturbed = changed_fraction > 0.025 or hard_cut
+
+                    if hard_cut:
+                        # A trajectory cannot cross a shot cut or an
+                        # unmodelled camera jump.  Abstain instead of drawing a
+                        # confident-looking path in the new coordinate system.
+                        track = None
+                        locked = False
+                        acquirer.clear()
+                        background = gray.astype(np.float32)
+                        valid_bounds = valid_bounds_for(gray)
+                        scene += 1
+                        acquisition_ready_frame = frame_idx + max(
+                            5, int(round(0.15 * src_fps))
+                        )
+
+                    if track is not None:
+                        # Advance Kalman covariance/coasting, but search around
+                        # the independently fitted ballistic path.  That keeps
+                        # a single bad blob from steering the next frame's ROI.
+                        track.predict()
+                        pred, fitted_velocity, _ = \
+                            track.trajectory_prediction(frame_idx)
+                    else:
+                        pred, fitted_velocity = None, (0.0, 0.0)
+                    search_roi = roi
+                    if pred is not None:
+                        px, py = pred
+                        lx, ly = track.last_measurement
+                        fitted_speed = float(np.hypot(*fitted_velocity))
+                        r = max(
+                            int(0.38 * params["search_px"]),
+                            int(0.68 * fitted_speed * (track.misses + 1) + 6),
+                        )
+                        x0 = int(max(0, min(px, lx) - r))
+                        y0 = int(max(0, min(py, ly) - r))
+                        x1 = int(min(gray.shape[1], max(px, lx) + r))
+                        y1 = int(min(gray.shape[0], max(py, ly) + r))
+                        dynamic_roi = ((x0, y0, x1 - x0, y1 - y0)
+                                       if x1 > x0 and y1 > y0 else None)
+                        search_roi = _intersect_rois(roi, dynamic_roi)
+
+                    candidates = []
+                    mask = np.zeros((1, 1), np.uint8)
+                    if not disturbed:
+                        detect = dict(params)
+                        detect["thresh"] = adaptive
+                        if track is not None:
+                            # After a multi-frame lock, look for the faint shaft
+                            # only inside its predicted corridor.  Trajectory
+                            # consistency supplies precision near impact, where
+                            # brightness and elongation both collapse.
+                            detect["thresh"] = max(
+                                8, int(round(0.62 * adaptive))
+                            )
+                            detect["min_area"] = max(
+                                2, int(params["min_area"] * TRACK_AREA_RELAX))
+                            detect["min_aspect"] = min(params["min_aspect"],
+                                                       TRACK_ASPECT_RELAX)
+                        candidates, mask = find_candidates(
+                            residual, detect, search_roi
+                        )
+                        for candidate in candidates:
+                            bx, by, bw, bh = candidate.box
+                            motion_patch = pair_diff[
+                                max(0, by):min(pair_diff.shape[0], by + bh),
+                                max(0, bx):min(pair_diff.shape[1], bx + bw),
+                            ]
+                            if motion_patch.size:
+                                candidate.motion_strength = float(
+                                    np.percentile(motion_patch, 85)
+                                )
+                                candidate.motion_fraction = float(np.mean(
+                                    motion_patch > max(10, 0.65 * adaptive)
+                                ))
+
+                    ranked = rank_candidates(candidates, track, params, pred)
+                    best = ranked[0] if track is None and ranked else None
+                    if track is not None:
+                        # Validate candidates in ranked order.  Previously the
+                        # nearest distractor could fail validation and hide a
+                        # valid arrow candidate immediately behind it.
+                        for candidate in ranked:
+                            if candidate_continues_flight(
+                                    track, candidate, frame_idx):
+                                best = candidate
+                                break
+
+                        if args.verbose:
+                            predicted, _, fit_rms = \
+                                track.trajectory_prediction(frame_idx)
+                            preview = [
+                                (round(candidate.cx, 1), round(candidate.cy, 1),
+                                 round(candidate.area, 1),
+                                 round(candidate.aspect, 2),
+                                 round(candidate.strength, 1),
+                                 candidate.threshold,
+                                 round(candidate.motion_strength, 1),
+                                 round(candidate.motion_fraction, 2),
+                                 candidate_continues_flight(
+                                     track, candidate, frame_idx
+                                 ))
+                                for candidate in ranked[:5]
+                            ]
+                            chosen = (None if best is None else
+                                      (round(best.cx, 1), round(best.cy, 1),
+                                       round(best.strength, 1)))
+                            print(
+                                f"frame {frame_idx}: pred=({predicted[0]:.1f},"
+                                f"{predicted[1]:.1f}) rms={fit_rms:.1f} "
+                                f"miss={track.misses} candidates={preview} "
+                                f"chosen={chosen}"
+                            )
+
+                        if best is not None:
+                            track.impact_search = False
+                            track.impact_start_frame = None
+                            track.impact_residuals.clear()
+                            track.correct(best, frame_idx)
+                        else:
+                            # Collection begins on the first miss, but this is
+                            # still a recoverable state: every later frame is
+                            # checked against the fitted trajectory.  This
+                            # handles multi-frame compression dropouts without
+                            # letting nearby background motion redirect flight.
+                            track.begin_impact_search(frame_idx)
+                            track.coast()
+                            track.add_impact_residual(residual)
+                            landing = (track.persistent_impact(
+                                adaptive, params, gray.shape
+                            ) if track.misses >= 5 else None)
+                            impact_wait = max(6, int(round(0.25 * src_fps)))
+                            expired = track.misses >= impact_wait
+                            if landing is not None or expired:
+                                if credible_flight(track, min_flight_speed):
+                                    shot = ShotResult(
+                                        len(completed) + 1, track, frame_idx,
+                                        gray.shape, landing is not None, scene,
+                                        landing=landing,
+                                    )
+                                    completed.append(shot)
+                                    print(
+                                        f"shot {shot.shot_id}: "
+                                        f"{shot.confidence} landing "
+                                        f"({shot.landing[0]:.1f}, "
+                                        f"{shot.landing[1]:.1f})"
+                                    )
+                                track, locked = None, False
+                                acquirer.clear()
+                                background = gray.astype(np.float32)
+                                cooldown = max(5, int(round(0.25 * src_fps)))
+                    elif not disturbed:
+                        if frame_idx < acquisition_ready_frame:
+                            acquirer.clear()
+                        elif cooldown > 0:
+                            cooldown -= 1
+                            acquirer.clear()
+                        elif not manual_mode or roi is not None:
+                            observations = acquirer.update(
+                                candidates, frame_idx, min_flight_speed,
+                                gray.shape,
+                            )
+                            if observations is not None:
+                                track = Track.from_observations(
+                                    observations,
+                                    allow_frame_holds=src_fps >= 45.0,
+                                    max_recoveries=(
+                                        6 if src_fps >= 45.0 else
+                                        4 if args.scale < 0.75 else 1
+                                    ),
+                                )
+                                print(f"track confirmed at frame {frame_idx} "
+                                      f"from {len(observations)} observations "
+                                      f"v={np.hypot(*track.velocity):.1f} "
+                                      f"path={[(round(o.cx), round(o.cy), round(o.aspect, 1)) for o in observations]}")
+
+                    full_mask = np.zeros(gray.shape, np.uint8)
+                    if search_roi is not None and mask.size > 1:
+                        x, y, w, h = search_roi
+                        mh, mw = mask.shape[:2]
+                        full_mask[y:y + min(h, mh), x:x + min(w, mw)] = \
+                            mask[:min(h, mh), :min(w, mw)]
+                    elif mask.size == full_mask.size:
+                        full_mask = mask
+
+                    line = streak_direction(full_mask, best.box) if best else None
+
+                    if track is None and not hard_cut:
+                        forming_track = any(
+                            len(hypothesis.observations) >= 2
+                            for hypothesis in acquirer.hypotheses
+                        )
+                        if forming_track:
+                            stable = np.zeros_like(gray, np.uint8)
+                            stable[vy0:vy1, vx0:vx1] = (
+                                residual[vy0:vy1, vx0:vx1] < adaptive
+                            ).astype(np.uint8) * 255
+                            cv2.accumulateWeighted(gray, background, 0.08,
+                                                   mask=stable)
+                        else:
+                            # Refresh all pixels while idle so repeated affine
+                            # warps cannot accumulate a ghost background.  A
+                            # flying arrow occupies a different tiny region on
+                            # each frame and is not integrated away in time.
+                            cv2.accumulateWeighted(gray, background, 0.25)
+
+                    prev_gray = gray
+
+                display_mode = ("MANUAL-LOCK" if locked else
+                                "MANUAL-ROI" if manual_mode else
+                                "TRACKING" if track is not None else
+                                "AUTO-CONFIRM")
+                sc = panel_scale(frame.shape[1], panel_w)
+                if not args.headless:
+                    composite = compose(
+                        frame, aligned, cv2.convertScaleAbs(residual,
+                                                           alpha=args.gain),
+                        gray, args.gain, panel_w,
+                        mark=lambda im: draw_marks(
+                            im, track, best, roi, locked, line, sc,
+                            completed, scene,
+                        ),
+                        rail=rail,
+                        rail_info=dict(
+                            mode=display_mode, track=track,
+                            frame_idx=frame_idx,
+                            fps=frame_idx / max(time.time() - t0, 1e-6),
+                            locked=locked, shot_count=len(completed),
+                        ),
+                    )
+                    target_dt = 100.0 / (
+                        src_fps * max(rail.value("speed"), 1)
+                    )
+                    wait_ms = int(max(
+                        1, (target_dt - (time.time() - frame_start)) * 1000
+                    ))
+
+                if writer is not None:
+                    annotated = frame.copy()
+                    draw_marks(
+                        annotated, track, best, roi, locked, line,
+                        panel_scale(frame.shape[1], PANEL_W), completed, scene,
+                    )
+                    writer.write(annotated)
+
+                if args.max_frames and frame_idx >= args.max_frames:
+                    break
+
+        if args.headless:
+            if processed_frame:
+                continue
+            break
+        if composite is None:
+            continue
+
+        cv2.imshow(win, composite)
+        key = cv2.waitKey(wait_ms if not paused else 30) & 0xFF
+        if key == ord("q"):
+            break
+        if key == ord(" "):
+            paused = not paused
+        elif key == ord("."):
+            step = True
+        elif key == ord("r") and is_file:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            prev_gray = background = track = None
+            completed.clear()
+            acquirer.clear()
+            locked = False
+            ended = paused = False
+            cooldown = frame_idx = scene = 0
+            roi = initial_roi
+            manual_mode = roi is not None
+            valid_bounds = valid_bounds_for(base_gray)
+            acquisition_ready_frame = max(
+                5, int(round(0.15 * src_fps))
+            )
+            t0 = time.time()
+        elif key == ord("a"):
+            manual_mode = not manual_mode
+            if manual_mode:
+                selection = cv2.selectROI(win, composite, showCrosshair=True)
+                roi = composite_to_frame_roi(selection, frame.shape, panel_w)
+                manual_mode = roi is not None
+            else:
+                roi = None
+        elif key == ord("c") and best is not None:
+            track = Track.from_observations(
+                [Observation(frame_idx, best)],
+                allow_frame_holds=src_fps >= 45.0,
+                max_recoveries=(
+                    6 if src_fps >= 45.0 else
+                    4 if args.scale < 0.75 else 1
+                ),
+            )
+            track.confirmed = True
+            acquirer.clear()
+            locked = True
+        elif key == ord("d"):
+            track, locked, roi, manual_mode = None, False, None, False
+            acquirer.clear()
+            background = gray.astype(np.float32)
+        elif key == ord("s"):
+            path = Path(args.outdir) / f"frame_{frame_idx:06d}.png"
+            cv2.imwrite(str(path), composite)
+            print(f"saved {path}")
+
+    if track is not None and credible_flight(track, min_flight_speed):
+        shot = ShotResult(len(completed) + 1, track, frame_idx, probe.shape,
+                          False, scene)
+        completed.append(shot)
+
+    summary = {
+        "source": str(args.source),
+        "fps": round(float(src_fps), 6),
+        "source_size": source_size,
+        "working_size": [int(probe.shape[1]), int(probe.shape[0])],
+        "scale": args.scale,
+        "shots": [shot.as_dict(probe.shape, src_fps, args.scale)
+                  for shot in completed],
+    }
+    if args.report:
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(summary, indent=2) + "\n")
+        print(f"saved report {report_path}")
+    if args.headless:
+        print(json.dumps(summary, indent=2))
+
+    cap.release()
+    if writer is not None:
+        writer.release()
+    if not args.headless:
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
