@@ -190,7 +190,10 @@ class CandidateSelectionTests(unittest.TestCase):
         )
         track.misses = 1
         track.recovery_count = 1
-        arrow_like_blob = make_candidate(20, 0, strength=100, threshold=20)
+        arrow_like_blob = make_candidate(
+            20, 0, strength=100, threshold=20,
+            motion_strength=5, motion_fraction=0,
+        )
         self.assertFalse(
             tracker.candidate_continues_flight(track, arrow_like_blob, 3)
         )

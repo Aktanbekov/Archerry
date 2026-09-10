@@ -356,6 +356,38 @@ def adaptive_diff_threshold(diff, bounds, ceiling):
     return int(np.clip(median + 6.0 * sigma + 3.0, 10, max(10, ceiling)))
 
 
+def find_flight_candidates(residual, pair_diff, params, roi, noise_threshold):
+    """Recover small current-frame signals hidden in a background contour.
+
+    The minimum of the two differences keeps fresh motion which also differs
+    from the preflight background. The old position in a frame-to-frame diff
+    alone is not evidence of where the arrow is now.
+    """
+    detect = dict(params)
+    detect["thresh"] = max(8, int(noise_threshold))
+    detect["min_area"] = max(2, int(params["min_area"] * 0.08))
+    detect["min_aspect"] = 10
+    current_motion = cv2.min(residual, pair_diff)
+    candidates, _ = find_candidates(current_motion, detect, roi)
+    out = []
+    for cand in candidates:
+        x, y, w, h = cand.box
+        motion = pair_diff[y:y + h, x:x + w]
+        foreground = residual[y:y + h, x:x + w]
+        active = motion > detect["thresh"]
+        if not active.any():
+            continue
+        # Reject a disappearing old shaft even if background interpolation
+        # leaves a weaker residual at its previous location.
+        if np.median(foreground[active]) < 0.65 * np.median(motion[active]):
+            continue
+        cand.motion_strength = float(np.percentile(motion, 85))
+        cand.motion_fraction = float(np.mean(active))
+        if cand.motion_strength >= max(20.0, 1.50 * detect["thresh"]):
+            out.append(cand)
+    return out
+
+
 def angle_difference(a, b):
     """Smallest unoriented line-angle difference, in degrees (0..90)."""
     return abs((a - b + 90.0) % 180.0 - 90.0)
@@ -382,6 +414,112 @@ def content_bounds(gray, level=8):
 # --------------------------------------------------------------------------
 # Track
 # --------------------------------------------------------------------------
+class FramePatch:
+    """A bounded recent-frame reference that follows camera motion.
+
+    ``roi`` uses (x, y, width, height). Only that crop is retained; pixels
+    outside its warped support never contribute to a residual. This lets a
+    caller compare a landing against a recent prearrival image without storing
+    and repeatedly warping several full-resolution frames.
+    """
+
+    def __init__(self, gray, roi):
+        if gray.ndim != 2:
+            raise ValueError("FramePatch requires a grayscale image")
+        self.frame_shape = gray.shape
+        h, w = self.frame_shape
+        x, y, width, height = roi if roi is not None else (0, 0, w, h)
+        x0 = min(w, max(0, int(np.floor(x))))
+        y0 = min(h, max(0, int(np.floor(y))))
+        x1 = min(w, max(x0, int(np.ceil(x + max(0, width)))))
+        y1 = min(h, max(y0, int(np.ceil(y + max(0, height)))))
+        self.origin = (x0, y0)
+        self.image = gray[y0:y1, x0:x1].astype(np.float32, copy=True)
+        self.valid = np.full(self.image.shape, 255, dtype=np.uint8)
+
+    @property
+    def bounds(self):
+        """Current crop bounds as (x0, y0, x1, y1), within the image."""
+        x, y = self.origin
+        h, w = self.image.shape
+        return (x, y, x + w, y + h)
+
+    def apply_affine(self, matrix):
+        """Warp only the crop and reject pixels without full source support."""
+        if not self.image.size:
+            return
+        matrix = np.asarray(matrix, dtype=np.float64)
+        if matrix.shape != (2, 3) or not np.isfinite(matrix).all():
+            raise ValueError("camera transform must be a finite 2x3 matrix")
+        x, y = self.origin
+        h, w = self.image.shape
+        corners = np.float64([
+            [x, y], [x + w - 1, y],
+            [x + w - 1, y + h - 1], [x, y + h - 1],
+        ])
+        projected = corners @ matrix[:, :2].T + matrix[:, 2]
+        frame_h, frame_w = self.frame_shape
+        lo = np.maximum(0, np.floor(projected.min(axis=0))).astype(int)
+        hi = np.minimum([frame_w, frame_h],
+                        np.ceil(projected.max(axis=0)) + 1).astype(int)
+        if np.any(hi <= lo):
+            self.origin = (0, 0)
+            self.image = np.zeros((0, 0), dtype=np.float32)
+            self.valid = np.zeros((0, 0), dtype=np.uint8)
+            return
+
+        local_matrix = matrix.copy()
+        local_matrix[:, 2] += matrix[:, :2] @ np.float64([x, y]) - lo
+        size = tuple(map(int, hi - lo))
+        image = cv2.warpAffine(
+            self.image, local_matrix, size, flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        )
+        support = cv2.warpAffine(
+            self.valid.astype(np.float32), local_matrix, size,
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        )
+        # A linearly interpolated edge is valid only if every contributing
+        # source pixel was valid. Otherwise zero padding would become a false
+        # bright residual, then spread inward over successive camera warps.
+        valid = np.where(support >= 254.99, 255, 0).astype(np.uint8)
+        rows, cols = np.nonzero(valid)
+        if not rows.size:
+            self.origin = (0, 0)
+            self.image = np.zeros((0, 0), dtype=np.float32)
+            self.valid = np.zeros((0, 0), dtype=np.uint8)
+            return
+        # Trim invalid corners so repeated rotations cannot inflate the
+        # stored rectangle independently of the actual reference support.
+        x0, x1 = int(cols.min()), int(cols.max()) + 1
+        y0, y1 = int(rows.min()), int(rows.max()) + 1
+        self.origin = (int(lo[0]) + x0, int(lo[1]) + y0)
+        self.image = image[y0:y1, x0:x1].copy()
+        self.valid = valid[y0:y1, x0:x1].copy()
+
+    def valid_mask(self):
+        """Return a full-frame uint8 mask (255 where the reference is known)."""
+        mask = np.zeros(self.frame_shape, dtype=np.uint8)
+        x0, y0, x1, y1 = self.bounds
+        mask[y0:y1, x0:x1] = self.valid
+        return mask
+
+    def residual(self, gray):
+        """Absolute current/reference difference, zero outside known support."""
+        if gray.shape != self.frame_shape:
+            raise ValueError("reference and current frame dimensions must match")
+        residual = np.zeros(self.frame_shape, dtype=np.uint8)
+        if self.image.size:
+            x0, y0, x1, y1 = self.bounds
+            difference = cv2.absdiff(gray[y0:y1, x0:x1].astype(np.float32),
+                                     self.image)
+            difference = cv2.convertScaleAbs(difference)
+            difference[self.valid == 0] = 0
+            residual[y0:y1, x0:x1] = difference
+        return residual
+
+
 class Observation:
     """Small, transformable snapshot of a candidate used during acquisition."""
 
@@ -621,7 +759,11 @@ class Track:
         self.confirmed = False
         self.impact_search = False
         self.impact_start_frame = None
+        # Map the first missing frame (the reported impact frame) into the
+        # current frame while persistence confirmation waits for more images.
+        self.impact_camera_transform = None
         self.impact_residuals = deque(maxlen=8)
+        self.impact_references = deque(maxlen=3)
 
     @classmethod
     def from_observations(cls, observations, allow_frame_holds=False,
@@ -692,6 +834,9 @@ class Track:
         self.history.append((cand.cx, cand.cy))
         self.tip_history.append(tuple(map(float, cand.tip(direction))))
         self.frame_history.append(int(frame_idx))
+        self.impact_search = False
+        self.impact_start_frame = None
+        self.impact_camera_transform = None
         if len(self.history) > 120:
             self.history.pop(0)
             self.tip_history.pop(0)
@@ -864,10 +1009,34 @@ class Track:
         if not self.impact_search:
             self.impact_search = True
             self.impact_start_frame = int(frame_idx)
+            self.impact_camera_transform = np.eye(3, dtype=np.float64)
             self.impact_residuals.clear()
 
     def add_impact_residual(self, residual):
         self.impact_residuals.append(residual.copy())
+
+    def remember_impact_background(self, aligned_previous, params):
+        """Retain a small prearrival view of the upcoming landing region."""
+        x, y = self.last_measurement
+        vx, vy = self.measured_velocity
+        radius = max(float(params["search_px"]), 3.0 * np.hypot(vx, vy))
+        h, w = aligned_previous.shape[:2]
+        x0, y0 = max(0, int(x - radius)), max(0, int(y - radius))
+        x1, y1 = min(w, int(x + radius + 1)), min(h, int(y + radius + 1))
+        if x1 > x0 and y1 > y0:
+            self.impact_references.append(FramePatch(
+                aligned_previous, (x0, y0, x1 - x0, y1 - y0)
+            ))
+
+    def impact_difference(self, gray, fallback, threshold):
+        if not self.impact_references:
+            return fallback, threshold
+        reference = self.impact_references[0]
+        difference = reference.residual(gray)
+        local_threshold = adaptive_diff_threshold(
+            difference, reference.bounds, threshold
+        )
+        return difference, local_threshold
 
     def persistent_impact(self, threshold, params, frame_shape):
         """Find a stable new shaft/change in a forward trajectory corridor."""
@@ -877,7 +1046,7 @@ class Track:
             np.stack(tuple(self.impact_residuals), axis=0), axis=0
         ).astype(np.uint8)
         detect = dict(params)
-        detect["thresh"] = max(10, int(threshold))
+        detect["thresh"] = max(8, int(round(0.62 * threshold)))
         detect["min_area"] = max(2, int(params["min_area"] * 0.08))
         detect["max_area"] = max(params["max_area"], int(params["max_area"] * 2))
         detect["min_aspect"] = 10
@@ -896,9 +1065,15 @@ class Track:
         forward = max(0.65 * params["search_px"], speed * 2.0)
         width = max(6.0, 0.22 * params["search_px"])
 
+        # The shaft body can remain behind the last measured leading tip.
+        # Gate the landing endpoint, rather than insisting its centroid has
+        # already crossed that tip.
+        back = max(width, float(max(self.last_box[2:]))
+                   if self.last_box is not None else width)
+        start = origin - direction * back
         end = origin + direction * forward
         corridor = np.zeros(frame_shape[:2], np.uint8)
-        cv2.line(corridor, tuple(np.int32(origin)), tuple(np.int32(end)),
+        cv2.line(corridor, tuple(np.int32(start)), tuple(np.int32(end)),
                  255, max(3, int(round(2.0 * width))))
         persistent = cv2.bitwise_and(persistent, corridor)
         candidates, _ = find_candidates(persistent, detect)
@@ -909,33 +1084,58 @@ class Track:
         expected = origin + direction * (0.35 * speed)
         scored = []
         for cand in candidates:
-            delta = np.float32([cand.cx, cand.cy]) - origin
+            tip = np.float32(cand.tip((vx, vy)))
+            delta = tip - origin
             along = float(delta @ direction)
             perpendicular = abs(float(delta[0] * direction[1] -
                                       delta[1] * direction[0]))
-            if not -0.25 * width <= along <= forward or perpendicular > width:
+            if not -0.5 * width <= along <= forward or perpendicular > width:
                 continue
             axis_error = angle_difference(cand.angle, direction_angle)
             # Call an impact "persistent" only when the median residual still
             # contains a shaft-like object aligned with the incoming flight.
             # Round target texture is common and must not override the last
             # measured arrow point with false confidence.
-            if cand.aspect < 1.6 or axis_error > 35.0:
+            compact = cand.aspect < 1.6
+            if compact:
+                # End-on arrows can become compact. Only a recent prearrival
+                # reference and a strong, local, persistent change may confirm
+                # that shape; the old scene background is insufficient.
+                if (not self.impact_references or
+                        cand.strength < max(20.0, 1.8 * detect["thresh"]) or
+                        np.linalg.norm(delta) > max(width, speed)):
+                    continue
+                tip = np.float32([cand.cx, cand.cy])
+            elif axis_error > 35.0:
                 continue
-            expected_error = float(np.hypot(cand.cx - expected[0],
-                                            cand.cy - expected[1]))
+            bx, by, bw, bh = cand.box
+            support = persistent[by:by + bh, bx:bx + bw] > detect["thresh"]
+            # Require the change to remain in the latest frames as well as
+            # the median; a short pause followed by motion is not a landing.
+            if not support.any() or any(
+                    np.mean(frame[by:by + bh, bx:bx + bw][support] >
+                            detect["thresh"]) < 0.6
+                    for frame in list(self.impact_residuals)[-2:]):
+                continue
+            expected_error = float(np.linalg.norm(tip - expected))
             if expected_error > max(0.45 * params["search_px"], 1.8 * speed):
                 continue
             score = (expected_error + perpendicular + 0.45 * axis_error
                      - 0.10 * cand.strength)
-            scored.append((score, cand))
+            scored.append((score, tip))
         if not scored:
             return None
-        cand = min(scored, key=lambda item: item[0])[1]
-        return tuple(map(float, cand.tip((vx, vy))))
+        tip = min(scored, key=lambda item: item[0])[1]
+        return tuple(map(float, tip))
 
     def apply_affine(self, matrix):
         """Keep state/history attached to the world while the camera moves."""
+        if self.impact_search and self.impact_camera_transform is not None:
+            camera_transform = np.eye(3, dtype=np.float64)
+            camera_transform[:2] = matrix
+            self.impact_camera_transform = (
+                camera_transform @ self.impact_camera_transform
+            )
         linear = matrix[:, :2].astype(np.float32)
         translation = matrix[:, 2].astype(np.float32)
         for attr in ("statePost", "statePre"):
@@ -955,6 +1155,8 @@ class Track:
         self.history = warp_points(self.history)
         self.tip_history = warp_points(self.tip_history)
         self.last_measurement = self.history[-1]
+        for reference in self.impact_references:
+            reference.apply_affine(matrix)
         if self.impact_residuals:
             self.impact_residuals = deque(
                 (cv2.warpAffine(mask, matrix, (mask.shape[1], mask.shape[0]),
@@ -1013,9 +1215,21 @@ class ShotResult:
             float(np.clip(landing[0], 0, w - 1)),
             float(np.clip(landing[1], 0, h - 1)),
         )
-        # Drawing coordinates follow later camera stabilisation transforms;
-        # report coordinates stay in the frame where the impact happened.
-        self.report_landing = self.landing
+        # Confirmation can happen several camera movements after impact.
+        # Drawing uses the current frame; exported coordinates must refer to
+        # the same image frame as impact_frame, including that waiting period.
+        report_landing = np.asarray(landing, dtype=np.float64)
+        if (track.impact_search and
+                track.impact_start_frame == self.impact_frame and
+                track.impact_camera_transform is not None):
+            report_landing = (
+                np.linalg.inv(track.impact_camera_transform) @
+                np.append(report_landing, 1.0)
+            )[:2]
+        self.report_landing = (
+            float(np.clip(report_landing[0], 0, w - 1)),
+            float(np.clip(report_landing[1], 0, h - 1)),
+        )
         self.scene = int(scene)
 
     def apply_affine(self, matrix):
@@ -1110,8 +1324,27 @@ def candidate_continues_flight(track, candidate, frame_idx):
     """Apply signal, dropout and physical gates for a locked track."""
     if track.misses > 3:
         return False
-    if track.misses and track.recovery_count >= track.max_recoveries:
+    if track.misses >= 2 and (
+            getattr(candidate, "motion_strength", 0.0) <
+            max(26.0, 1.8 * candidate.threshold) or
+            getattr(candidate, "motion_fraction", 0.0) < 0.15):
         return False
+    if track.misses and track.recovery_count >= track.max_recoveries:
+        # Repeated compression dropouts are common as the arrow gets smaller.
+        # A lifetime recovery quota discarded even a clearly visible arrow.
+        # Beyond the ordinary budget require fresh motion and a tighter fit,
+        # so a bright static residual cannot repeatedly hijack the trajectory.
+        expected, velocity, rms = track.trajectory_prediction(frame_idx)
+        error = float(np.hypot(candidate.cx - expected[0],
+                               candidate.cy - expected[1]))
+        fresh_motion = (
+            getattr(candidate, "motion_fraction", 0.0) >= 0.15 and
+            getattr(candidate, "motion_strength", 0.0) >=
+            max(20.0, 1.10 * candidate.threshold)
+        )
+        if not fresh_motion or error > max(4.0, 0.55 * np.hypot(*velocity)
+                                          + 2.0 * rms):
+            return False
     ratio = 1.50 if track.misses else 1.38
     signal_floor = max(
         candidate.threshold + (8.0 if track.misses else 3.0),
@@ -1123,7 +1356,12 @@ def candidate_continues_flight(track, candidate, frame_idx):
             14.0, 0.90 * max(candidate.threshold, 1)
         )
     )
-    return ((candidate.strength >= signal_floor or pairwise_motion) and
+    # A bright frozen-background edge is not fresh movement. Without this
+    # stronger signal requirement a succession of target markings can look
+    # like a plausible continuation after the real arrow has disappeared.
+    static_signal = candidate.strength >= max(signal_floor,
+                                               1.8 * candidate.threshold)
+    return ((static_signal or pairwise_motion) and
             track.measurement_is_flight(candidate, frame_idx))
 
 
@@ -1805,6 +2043,15 @@ def main():
                                     motion_patch > max(10, 0.65 * adaptive)
                                 ))
 
+                        if track is not None:
+                            pair_threshold = adaptive_diff_threshold(
+                                pair_diff, valid_bounds, params["thresh"]
+                            )
+                            candidates.extend(find_flight_candidates(
+                                residual, pair_diff, params, search_roi,
+                                pair_threshold,
+                            ))
+
                     ranked = rank_candidates(candidates, track, params, pred)
                     best = ranked[0] if track is None and ranked else None
                     if track is not None:
@@ -1848,6 +2095,7 @@ def main():
                             track.impact_start_frame = None
                             track.impact_residuals.clear()
                             track.correct(best, frame_idx)
+                            track.remember_impact_background(aligned, params)
                         else:
                             # Collection begins on the first miss, but this is
                             # still a recoverable state: every later frame is
@@ -1856,10 +2104,14 @@ def main():
                             # letting nearby background motion redirect flight.
                             track.begin_impact_search(frame_idx)
                             track.coast()
-                            track.add_impact_residual(residual)
+                            impact_diff, impact_threshold = track.impact_difference(
+                                gray, residual, adaptive
+                            )
+                            if not disturbed:
+                                track.add_impact_residual(impact_diff)
                             landing = (track.persistent_impact(
-                                adaptive, params, gray.shape
-                            ) if track.misses >= 5 else None)
+                                impact_threshold, params, gray.shape
+                            ) if track.misses >= 5 and not disturbed else None)
                             impact_wait = max(6, int(round(0.25 * src_fps)))
                             expired = track.misses >= impact_wait
                             if landing is not None or expired:
