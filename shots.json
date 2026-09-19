@@ -1,0 +1,114 @@
+{
+  "source": "11.mp4",
+  "fps": 30.0,
+  "source_size": [
+    1080,
+    1920
+  ],
+  "working_size": [
+    1080,
+    1920
+  ],
+  "scale": 1.0,
+  "frames_read": 161,
+  "duplicate_frames": 0,
+  "scenes": 1,
+  "shots": [
+    {
+      "shot": 1,
+      "start_frame": 18,
+      "end_frame": 38,
+      "last_visible_frame": 37,
+      "impact_frame": 38,
+      "confirmed_frame": 48,
+      "start_seconds": 0.5667,
+      "end_seconds": 1.2333,
+      "last_visible_seconds": 1.2,
+      "impact_seconds": 1.2333,
+      "confirmed_seconds": 1.5667,
+      "landing_px": [
+        534.35,
+        1055.07
+      ],
+      "landing_source_px": [
+        534.35,
+        1055.07
+      ],
+      "landing_working_px": [
+        534.35,
+        1055.07
+      ],
+      "landing_normalized": [
+        0.494765,
+        0.549517
+      ],
+      "confidence": "persistent",
+      "visible_points": 19,
+      "scene": 0
+    },
+    {
+      "shot": 2,
+      "start_frame": 58,
+      "end_frame": 67,
+      "last_visible_frame": 66,
+      "impact_frame": 67,
+      "confirmed_frame": 102,
+      "start_seconds": 1.9,
+      "end_seconds": 2.2,
+      "last_visible_seconds": 2.1667,
+      "impact_seconds": 2.2,
+      "confirmed_seconds": 3.3667,
+      "landing_px": [
+        64.98,
+        1380.2
+      ],
+      "landing_source_px": [
+        64.98,
+        1380.2
+      ],
+      "landing_working_px": [
+        64.98,
+        1380.2
+      ],
+      "landing_normalized": [
+        0.060164,
+        0.718853
+      ],
+      "confidence": "estimated",
+      "visible_points": 6,
+      "scene": 0
+    },
+    {
+      "shot": 3,
+      "start_frame": 111,
+      "end_frame": 119,
+      "last_visible_frame": 118,
+      "impact_frame": 119,
+      "confirmed_frame": 154,
+      "start_seconds": 3.6667,
+      "end_seconds": 3.9333,
+      "last_visible_seconds": 3.9,
+      "impact_seconds": 3.9333,
+      "confirmed_seconds": 5.1,
+      "landing_px": [
+        852.23,
+        1752.17
+      ],
+      "landing_source_px": [
+        852.23,
+        1752.17
+      ],
+      "landing_working_px": [
+        852.23,
+        1752.17
+      ],
+      "landing_normalized": [
+        0.789099,
+        0.912591
+      ],
+      "confidence": "estimated",
+      "visible_points": 6,
+      "scene": 0
+    }
+  ]
+}
