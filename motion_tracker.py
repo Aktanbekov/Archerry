@@ -3,8 +3,8 @@
 Four-panel trajectory and impact tracker for fast, small objects.
 
 Panels:
-  [ original + overlay ] [ stabilised background ]
-  [ residual, brightened ] [ gray frame N ]
+  [ original + overlay ] [ stabilised previous frame ]
+  [ residual, display-brightened ] [ gray frame N ]
 
 Detection uses a stabilised, slowly-updated background rather than a plain
 frame-to-frame absolute difference.  That distinction is important: a plain
@@ -19,6 +19,9 @@ Keys:
   d      cancel lock, return to auto-scan
   .      step one frame (while paused)
   j / l  seek 5 seconds back / forward (arrow keys do the same)
+  f      toggle full screen
+  v      cycle through the four displays and the diagnostic grid
+  1-4    show original, previous, residual or grayscale full size
   r      restart the clip from the first frame
   s      save the current 4-panel composite to disk
   q      quit
@@ -100,8 +103,10 @@ TRACKBARS = [
     ("search_px", 400),
 ]
 
-PANEL_W = 640   # default width of each panel in the composite
-RAIL_W = 320    # width of the control column beside the panels
+PANEL_W = 960   # large primary view; diagnostics are fitted to the same height
+RAIL_W = 400    # wide enough for readable controls on a laptop display
+DEFAULT_WINDOW_H = 900
+MIN_PLAYER_H = 720
 
 SEEK_SECONDS = 5.0
 # waitKeyEx codes for the arrow keys. highgui reports them differently per
@@ -1013,6 +1018,18 @@ class Track:
         velocity = (float(np.polyval(deriv_x, t)),
                     float(np.polyval(deriv_y, t)))
         rms = float(np.sqrt(np.mean(errors * errors))) if len(errors) else 0.0
+        # Perspective makes an approaching target shrink the image velocity
+        # sharply. A quadratic fitted through that deceleration eventually
+        # turns around and predicts the arrow flying backwards. Continue along
+        # its last measured segment when the fit reverses; a reversed forecast
+        # must never move the search box away from an otherwise valid arrow.
+        last_dt = max(1, self.frame_history[-1] - self.frame_history[-2])
+        recent = (points[-1] - points[-2]) / last_dt
+        displacement = np.asarray(pred) - points[-1]
+        if degree == 2 and (np.dot(velocity, recent) <= 0 or
+                            np.dot(displacement, recent) < 0):
+            velocity = tuple(map(float, recent))
+            pred = tuple(map(float, points[-1] + max(0.0, t) * recent))
         return pred, velocity, rms
 
     def measurement_is_flight(self, cand, frame_idx):
@@ -1104,7 +1121,13 @@ class Track:
         """Retain a small prearrival view of the upcoming landing region."""
         x, y = self.last_measurement
         vx, vy = self.measured_velocity
-        radius = max(float(params["search_px"]), 3.0 * np.hypot(vx, vy))
+        # Preserve enough prearrival context for the whole shaft after impact,
+        # not only for its incoming centroid. A long arrow can pivot roughly
+        # 90 degrees around the embedded tip; session05's shaft consequently
+        # extends well outside the old one-search-radius crop even though its
+        # pivot is exactly where the flight predicts.
+        radius = max(2.0 * float(params["search_px"]),
+                     4.0 * np.hypot(vx, vy))
         h, w = aligned_previous.shape[:2]
         x0, y0 = max(0, int(x - radius)), max(0, int(y - radius))
         x1, y1 = min(w, int(x + radius + 1)), min(h, int(y + radius + 1))
@@ -1178,20 +1201,27 @@ class Track:
         if x1 <= x0 or y1 <= y0:
             return None
 
-        # Both images must support the line. Pair difference proves that it is
-        # moving now; the prearrival difference proves that it is a new object,
-        # rather than an old edge revealed by tiny registration changes.
-        fresh = cv2.min(pair_diff, impact_diff)
-        local = fresh[y0:y1, x0:x1]
+        # Propose the complete shaft from the prearrival difference. Taking the
+        # per-pixel minimum with pairwise motion before Hough detection breaks a
+        # rotating shaft into its old and new halves, so neither half is long
+        # enough to become a line. Pairwise support is still mandatory below;
+        # it validates each proposal and rejects static background edges.
+        local = impact_diff[y0:y1, x0:x1]
         line_threshold = max(8, int(round(0.62 * threshold)))
         binary = (local >= line_threshold).astype(np.uint8) * 255
         binary = cv2.morphologyEx(
             binary, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)
         )
-        min_length = max(24, int(round(0.40 * params["search_px"])))
+        # Near impact the shaft is no longer a long motion-blurred streak. It
+        # can be only a quarter of the ordinary search radius after resampling,
+        # especially when it turns almost perpendicular to the incoming path.
+        # The stable-pivot checks below supply the precision; demanding a
+        # 40-pixel Hough segment here made session05's clearly visible shaft
+        # disappear between flight tracking and impact confirmation.
+        min_length = max(16, int(round(0.24 * params["search_px"])))
         lines = cv2.HoughLinesP(
             binary, 1, np.pi / 360.0,
-            threshold=max(12, int(round(0.18 * min_length))),
+            threshold=max(8, int(round(0.18 * min_length))),
             minLineLength=min_length,
             maxLineGap=max(6, int(round(0.14 * params["search_px"]))),
         )
@@ -1284,7 +1314,11 @@ class Track:
         # even though the physical pivot was fixed. This tolerance is still
         # much smaller than the required free-end sweep below.
         if (pivot_spread > max(12.0, 0.30 * params["search_px"]) or
-                median_length < 0.85 * params["search_px"] or
+                # The visible shaft in session05 is about 0.8 of the search
+                # radius after resampling. Stable pivot and free-end motion are
+                # the actual impact evidence; tying length almost one-for-one
+                # to a search tuning knob rejected that valid observation.
+                median_length < 0.70 * params["search_px"] or
                 free_spread < max(18.0, 0.12 * median_length) or
                 angle_span < 4.0):
             return None
@@ -1638,8 +1672,11 @@ def rank_candidates(candidates, track, params, pred):
     scored = []
     for cand in candidates:
         distance = float(np.hypot(cand.cx - px, cand.cy - py))
-        if distance > gate:
-            continue
+        # Distance orders candidates; it must not discard a measurement before
+        # the time-aware trajectory check in candidate_continues_flight().
+        # A decelerating arrow (especially with repeated source frames) can
+        # trail the extrapolation while still lying on the measured flight.
+        # The search ROI and trajectory corridor provide the spatial gates.
         size_penalty = 0.0
         if track.last_box is not None:
             previous_area = max(track.last_box[2] * track.last_box[3], 1)
@@ -1746,10 +1783,11 @@ def clock(seconds):
 
 
 def label(img, text, colour=(255, 255, 255), sc=1.0):
-    cv2.rectangle(img, (0, 0), (img.shape[1], int(30 * sc)), (0, 0, 0), -1)
-    cv2.putText(img, text, (int(10 * sc), int(21 * sc)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, colour,
-                max(1, int(1.5 * sc)), cv2.LINE_AA)
+    """Draw a panel title that stays legible after a high-resolution resize."""
+    cv2.rectangle(img, (0, 0), (img.shape[1], int(42 * sc)), (8, 8, 8), -1)
+    cv2.putText(img, text, (int(14 * sc), int(29 * sc)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.72 * sc, colour,
+                max(1, int(2 * sc)), cv2.LINE_AA)
     return img
 
 
@@ -1799,6 +1837,18 @@ def draw_marks(img, track, cand, roi, locked, streak_line, sc,
             tx, ty = map(int, track.tip_history[-1])
             cv2.circle(img, (tx, ty), max(4, int(5 * sc)),
                        (255, 80, 255), -1, cv2.LINE_AA)
+
+        # A pivoted arrow is no longer a valid flight correction, but it is
+        # still being observed by the impact detector. Show that provisional
+        # evidence while the stable-pivot confirmation accumulates instead of
+        # leaving the display frozen on the last in-flight point.
+        if track.impact_wobble_observations:
+            _, pivot, free, _, _ = track.impact_wobble_observations[-1]
+            pivot = tuple(np.int32(pivot))
+            free = tuple(np.int32(free))
+            cv2.line(img, free, pivot, (0, 220, 255), th, cv2.LINE_AA)
+            cv2.circle(img, pivot, max(5, int(6 * sc)),
+                       (0, 220, 255), th, cv2.LINE_AA)
 
     if streak_line is not None:
         x1, y1, x2, y2 = streak_line
@@ -1868,6 +1918,8 @@ class ControlRail:
         self.sliders = [Slider(k, k, 0, hi, params[k]) for k, hi in specs]
         self.sliders.append(Slider("speed", "speed %", 5, 200, speed))
         self.dragging = None
+        self.buttons = []
+        self.pending_action = None
 
     def value(self, key):
         for s in self.sliders:
@@ -1890,6 +1942,10 @@ class ControlRail:
         if event == cv2.EVENT_LBUTTONDOWN:
             if rx < 0:
                 return
+            for action, (x0, y0, x1, y1) in self.buttons:
+                if x0 <= rx <= x1 and y0 <= y <= y1:
+                    self.pending_action = action
+                    return
             s = self._hit(rx, y)
             if s is not None:
                 self.dragging = s
@@ -1922,89 +1978,177 @@ class ControlRail:
         elif event == cv2.EVENT_LBUTTONUP:
             self.dragging = None
 
+    def consume_action(self):
+        action, self.pending_action = self.pending_action, None
+        return action
+
     # -- rendering ---------------------------------------------------------
     def _row(self, img, s, y, pad):
         w = self.width - 2 * pad
-        cv2.putText(img, s.label, (pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44,
-                    (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.putText(img, s.label, (pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.56,
+                    (232, 232, 232), 1, cv2.LINE_AA)
         val = str(s.value)
-        (tw, _), _ = cv2.getTextSize(val, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+        (tw, _), _ = cv2.getTextSize(val, cv2.FONT_HERSHEY_SIMPLEX, 0.56, 1)
         cv2.putText(img, val, (pad + w - tw, y), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.44, (0, 220, 255), 1, cv2.LINE_AA)
-        ty = y + 13
+                    0.56, (40, 230, 255), 1, cv2.LINE_AA)
+        ty = y + 15
         x0, x1 = pad, pad + w
-        cv2.rectangle(img, (x0, ty), (x1, ty + 6), (62, 62, 62), -1)
+        cv2.rectangle(img, (x0, ty), (x1, ty + 8), (72, 72, 72), -1)
         span = float(s.hi - s.lo) or 1.0
         kx = int(x0 + (s.value - s.lo) / span * (x1 - x0))
-        cv2.rectangle(img, (x0, ty), (kx, ty + 6), (0, 140, 190), -1)
-        cv2.circle(img, (kx, ty + 3), 7, (0, 220, 255), -1)
-        cv2.circle(img, (kx, ty + 3), 7, (25, 25, 25), 1)
+        cv2.rectangle(img, (x0, ty), (kx, ty + 8), (0, 158, 210), -1)
+        cv2.circle(img, (kx, ty + 4), 8, (40, 230, 255), -1)
+        cv2.circle(img, (kx, ty + 4), 8, (25, 25, 25), 1)
         # Hit box covers the whole row, label included, not just the groove:
         # the composite is typically shown scaled down, so a 24px band can be
         # a handful of screen pixels.  The next row's label sits at ty + 32,
         # so this stays clear of it.
-        s.groove = (x0, ty - 9, x1, ty + 15)
-        s.track = (x0, y - 12, x1, ty + 16)
-        return ty + 32
+        s.groove = (x0, ty - 9, x1, ty + 17)
+        s.track = (x0, y - 14, x1, ty + 18)
+        return ty + 33
 
     def draw(self, height, mode, track, frame_idx, fps, locked, shot_count=0,
-             position=None):
-        img = np.full((height, self.width, 3), 26, np.uint8)
-        pad, y = 16, 32
+             position=None, paused=False, ended=False, view_mode="player",
+             fullscreen=False):
+        img = np.full((height, self.width, 3), 22, np.uint8)
+        pad, y = 20, 38
+        self.buttons = []
 
         def line(yy):
             cv2.line(img, (pad, yy), (self.width - pad, yy), (70, 70, 70), 1)
 
-        def text(t, yy, colour=(225, 225, 225), sc=0.46, th=1):
+        def text(t, yy, colour=(232, 232, 232), sc=0.56, th=1):
             cv2.putText(img, t, (pad, yy), cv2.FONT_HERSHEY_SIMPLEX, sc,
                         colour, th, cv2.LINE_AA)
 
-        text("TRACKER", y, (255, 255, 255), 0.62, 2); y += 26
-        line(y); y += 26
-        text(f"MODE  {mode}", y, (80, 255, 80) if locked else (0, 220, 255),
-             0.5); y += 26
+        def button(action, title, x0, yy, x1, button_h=34, font=0.47,
+                   active=False):
+            fill = (88, 72, 20) if active else (48, 48, 48)
+            edge = (40, 210, 255) if active else (92, 92, 92)
+            cv2.rectangle(img, (x0, yy), (x1, yy + button_h), fill, -1)
+            cv2.rectangle(img, (x0, yy), (x1, yy + button_h), edge, 1)
+            (tw, th), _ = cv2.getTextSize(
+                title, cv2.FONT_HERSHEY_SIMPLEX, font, 1
+            )
+            cv2.putText(img, title,
+                        (x0 + max(3, (x1 - x0 - tw) // 2),
+                         yy + (button_h + th) // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, font, (245, 245, 245), 1,
+                        cv2.LINE_AA)
+            self.buttons.append((action, (x0, yy, x1, yy + button_h)))
+
+        text("ARROW TRACKER", y, (255, 255, 255), 0.78, 2); y += 23
+        state = "ENDED" if ended else "PAUSED" if paused else "PLAYING"
+        text(state, y, (80, 210, 255) if paused else (80, 255, 150), 0.62, 2)
+        screen_text = "FULL SCREEN" if fullscreen else "WINDOWED"
+        (screen_w, _), _ = cv2.getTextSize(
+            screen_text, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1
+        )
+        cv2.putText(img, screen_text, (self.width - pad - screen_w, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (150, 150, 150), 1,
+                    cv2.LINE_AA)
+        y += 22
+        line(y); y += 25
+        text(f"MODE  {mode}", y, (80, 255, 80) if locked else (40, 230, 255),
+             0.58, 2); y += 25
+
+        if position is not None:
+            now, duration = position
+            text(f"{clock(now)}  /  {clock(duration)}", y,
+                 (245, 245, 245), 0.64, 2); y += 14
+            x0, x1 = pad, self.width - pad
+            cv2.rectangle(img, (x0, y), (x1, y + 8), (70, 70, 70), -1)
+            progress = min(1.0, max(0.0, now / max(duration, 1e-9)))
+            cv2.rectangle(img, (x0, y),
+                          (x0 + int((x1 - x0) * progress), y + 8),
+                          (40, 210, 255), -1)
+            y += 22
+
+        gap = 6
+        bw = (self.width - 2 * pad - 2 * gap) // 3
+        for i, (action, title) in enumerate((
+                ("back", "-5 SEC"), ("toggle_pause", "PLAY / PAUSE"),
+                ("forward", "+5 SEC"))):
+            x0 = pad + i * (bw + gap)
+            button(action, title, x0, y, x0 + bw)
+        y += 41
+        for i, (action, title) in enumerate((
+                ("restart", "RESTART"), ("next_view", "NEXT VIEW"),
+                ("fullscreen", "FULLSCREEN"))):
+            x0 = pad + i * (bw + gap)
+            button(action, title, x0, y, x0 + bw)
+        y += 41
+
+        view_buttons = (
+            ("view_player", "1 ORIG", "player"),
+            ("view_previous", "2 PREV", "previous"),
+            ("view_residual", "3 DIFF", "residual"),
+            ("view_gray", "4 GRAY", "gray"),
+            ("view_grid", "ALL 4", "grid"),
+        )
+        view_gap = 5
+        view_w = (self.width - 2 * pad - view_gap * 4) // 5
+        for i, (action, title, target) in enumerate(view_buttons):
+            x0 = pad + i * (view_w + view_gap)
+            active = (view_mode == target or
+                      (view_mode == "original" and target == "player"))
+            button(action, title, x0, y, x0 + view_w, 30, 0.36, active)
+        y += 40
+
         if track is not None:
             vx, vy = track.velocity
-            text(f"v  {np.hypot(vx, vy):.1f} px/frame", y, (0, 220, 255)); y += 19
-            text(f"   ({vx:+.1f}, {vy:+.1f})", y, (150, 150, 150), 0.4); y += 24
+            text(f"speed  {np.hypot(vx, vy):.1f} px/frame", y,
+                 (40, 230, 255)); y += 21
         else:
-            text("v  --", y, (120, 120, 120)); y += 43
-        text(f"frame {frame_idx}", y, (170, 170, 170), 0.42); y += 17
-        if position is not None:
-            text(f"time  {clock(position[0])} / {clock(position[1])}", y,
-                 (170, 170, 170), 0.42); y += 17
-        text(f"shots {shot_count}", y, (170, 170, 170), 0.42); y += 17
-        text(f"{fps:.1f} fps processing", y, (170, 170, 170), 0.42); y += 24
-        line(y); y += 28
+            text("speed  --", y, (135, 135, 135)); y += 21
+        text(f"frame {frame_idx}    shots {shot_count}    {fps:.1f} fps", y,
+             (185, 185, 185), 0.5); y += 21
+        view_name = {
+            "player": "ORIGINAL + OVERLAY", "original": "ORIGINAL + OVERLAY",
+            "previous": "STABILISED PREVIOUS", "residual": "RESIDUAL",
+            "gray": "GRAYSCALE", "grid": "ALL 4 DIAGNOSTIC VIEWS",
+        }.get(view_mode, view_mode.upper())
+        text(view_name, y, (145, 145, 145), 0.48); y += 21
+        line(y); y += 25
 
         for s in self.sliders:
             y = self._row(img, s, y, pad)
 
-        y += 6
-        line(y); y += 24
-        for key, what in (("space", "pause"), (".", "step frame"),
-                          ("j l", f"seek {SEEK_SECONDS:.0f}s (arrows)"),
-                          ("r", "restart"), ("c", "lock on"),
-                          ("d", "cancel lock"), ("a", "manual ROI"),
-                          ("s", "save frame"), ("q", "quit")):
-            if y > height - 12:
-                break
-            cv2.putText(img, key, (pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44,
-                        (0, 220, 255), 1, cv2.LINE_AA)
-            cv2.putText(img, what, (pad + 62, y), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.44, (185, 185, 185), 1, cv2.LINE_AA)
-            y += 21
+        y += 3
+        line(y); y += 22
+        shortcut_columns = (
+            (("space", "pause"), (".", "step"),
+             ("j / l", f"seek {SEEK_SECONDS:.0f}s"), ("f", "full screen"),
+             ("v", "next view"), ("q", "quit")),
+            (("r", "restart"), ("c", "lock on"), ("d", "cancel"),
+             ("a", "manual ROI"), ("s", "save frame"),
+             ("1-4", "pick view")),
+        )
+        column_w = (self.width - 2 * pad) // 2
+        for column, shortcuts in enumerate(shortcut_columns):
+            x = pad + column * column_w
+            yy = y
+            for key, what in shortcuts:
+                if yy > height - 10:
+                    break
+                cv2.putText(img, key, (x, yy), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.43, (40, 230, 255), 1, cv2.LINE_AA)
+                cv2.putText(img, what, (x + 52, yy),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.43,
+                            (205, 205, 205), 1, cv2.LINE_AA)
+                yy += 19
         return img
 
 
 def compose(original, gray_prev, diff_vis, gray_cur, gain, panel_w,
-            mark=None, rail=None, rail_info=None):
-    """Stack the four views into a 2x2 grid, with the control rail beside it."""
+            mark=None, rail=None, rail_info=None, view_mode="grid",
+            min_player_h=0):
+    """Build either a large player view or the four-panel diagnostic grid."""
     sc = panel_scale(original.shape[1], panel_w)
     views = [
         (original,  "1. original + overlay", (80, 255, 80)),
-        (gray_prev, "2. stabilised background", (255, 255, 255)),
-        (diff_vis,  f"3. background residual, {gain}x", (80, 200, 255)),
+        (gray_prev, "2. stabilised previous frame", (255, 255, 255)),
+        (diff_vis,  f"3. background residual, display {gain}x", (80, 200, 255)),
         (gray_cur,  "4. grayscale, frame N", (255, 255, 255)),
     ]
     scaled = []
@@ -2015,14 +2159,26 @@ def compose(original, gray_prev, diff_vis, gray_cur, gain, panel_w,
         label(pan, text, colour, sc)
         h, w = pan.shape[:2]
         scaled.append(cv2.resize(pan, (panel_w, int(h * panel_w / w))))
-    grid = np.vstack([np.hstack(scaled[:2]), np.hstack(scaled[2:])])
+    if view_mode != "grid":
+        selected = {
+            "player": 0, "original": 0, "previous": 1,
+            "residual": 2, "gray": 3,
+        }.get(view_mode, 0)
+        primary = scaled[selected]
+        height = max(primary.shape[0], int(min_player_h))
+        grid = np.full((height, primary.shape[1], 3), 8, np.uint8)
+        y0 = (height - primary.shape[0]) // 2
+        grid[y0:y0 + primary.shape[0]] = primary
+    else:
+        grid = np.vstack([np.hstack(scaled[:2]), np.hstack(scaled[2:])])
     if rail is None:
         return grid
     rail.origin_x = grid.shape[1]
     return np.hstack([grid, rail.draw(grid.shape[0], **rail_info)])
 
 
-def composite_to_frame_roi(sel, frame_shape, panel_w):
+def composite_to_frame_roi(sel, frame_shape, panel_w, view_mode="grid",
+                           min_player_h=0):
     """
     Convert a selectROI box drawn on the 2x2 composite into frame coordinates.
 
@@ -2037,11 +2193,18 @@ def composite_to_frame_roi(sel, frame_shape, panel_w):
     sx, sy, sw, sh = (int(v) for v in sel)
     if sw <= 0 or sh <= 0:
         return None
-    if sx >= 2 * panel_w:          # dragged in the control rail, not a panel
+    panel_columns = 2 if view_mode == "grid" else 1
+    if sx >= panel_columns * panel_w:  # dragged in the control rail
         return None
 
     sx %= panel_w
-    sy %= panel_h
+    if view_mode == "grid":
+        sy %= panel_h
+    else:
+        y_offset = max(0, (max(panel_h, int(min_player_h)) - panel_h) // 2)
+        if sy < y_offset or sy >= y_offset + panel_h:
+            return None
+        sy -= y_offset
     sw = min(sw, panel_w - sx)
     sh = min(sh, panel_h - sy)
     if sw <= 0 or sh <= 0:
@@ -2197,9 +2360,17 @@ def main():
     ap.add_argument("--scale", type=float, default=1.0,
                     help="resize frames before processing; e.g. 0.5 is ~4x faster")
     ap.add_argument("--panel-w", type=int, default=PANEL_W,
-                    help=f"width of each display panel (default {PANEL_W})")
-    ap.add_argument("--max-h", type=int, default=0,
-                    help="shrink display to at most this height")
+                    help=f"width of the primary display panel (default {PANEL_W})")
+    ap.add_argument("--max-h", type=int, default=DEFAULT_WINDOW_H,
+                    help=f"fit display within this height (default {DEFAULT_WINDOW_H})")
+    ap.add_argument(
+        "--view",
+        choices=("player", "original", "previous", "residual", "gray", "grid"),
+        default="player",
+        help="start with one selected display or all four diagnostic views",
+    )
+    ap.add_argument("--fullscreen", action="store_true",
+                    help="open full screen; press f to toggle at any time")
     ap.add_argument("--speed", type=float, default=1.0,
                     help="interactive playback speed; detection still sees every frame")
     ap.add_argument("--outdir", default="captures")
@@ -2271,13 +2442,32 @@ def main():
           f"min_speed={min_flight_speed:.1f}px/frame "
           f"search={params['search_px']}px")
 
-    panel_w = max(120, int(args.panel_w))
+    requested_panel_w = max(120, int(args.panel_w))
     ph, pw = probe.shape[:2]
-    if args.max_h > 0:
-        total_h = 2 * int(ph * panel_w / pw)
-        if total_h > args.max_h:
-            panel_w = max(120, int(panel_w * args.max_h / float(total_h)))
-    grid_h = 2 * int(ph * panel_w / pw)
+
+    def fitted_panel_width(mode):
+        panel_w = requested_panel_w
+        rows = 2 if mode == "grid" else 1
+        if args.max_h > 0:
+            total_h = rows * int(ph * panel_w / pw)
+            if total_h > args.max_h:
+                panel_w = max(
+                    120, int(panel_w * args.max_h / float(total_h))
+                )
+        return panel_w
+
+    view_mode = args.view
+    fullscreen = bool(args.fullscreen)
+    panel_w = fitted_panel_width(view_mode)
+    player_min_h = (
+        min(MIN_PLAYER_H, args.max_h) if
+        view_mode != "grid" and requested_panel_w >= 320 and args.max_h > 0
+        else 0
+    )
+    grid_h = ((2 if view_mode == "grid" else 1) *
+              int(ph * panel_w / pw))
+    if view_mode != "grid":
+        grid_h = max(grid_h, player_min_h)
 
     Path(args.outdir).mkdir(parents=True, exist_ok=True)
     rail = None
@@ -2288,8 +2478,13 @@ def main():
             speed=int(max(5, min(200, round(args.speed * 100)))),
         )
         cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(win, 2 * panel_w + RAIL_W, grid_h)
+        columns = 2 if view_mode == "grid" else 1
+        cv2.resizeWindow(win, columns * panel_w + RAIL_W, grid_h)
         cv2.setMouseCallback(win, rail.on_mouse)
+        if fullscreen:
+            cv2.setWindowProperty(
+                win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN
+            )
 
     writer = None
     if args.output:
@@ -2341,6 +2536,7 @@ def main():
         frame_img, aligned_img, residual_img, gray_img, proc_fps = view
         mode = ("MANUAL-LOCK" if locked else
                 "MANUAL-ROI" if manual_mode else
+                "IMPACT-SEARCH" if track is not None and track.impact_search else
                 "TRACKING" if track is not None else
                 "AUTO-CONFIRM")
         sc = panel_scale(frame_img.shape[1], panel_w)
@@ -2356,7 +2552,10 @@ def main():
             rail_info=dict(
                 mode=mode, track=track, frame_idx=frame_idx, fps=proc_fps,
                 locked=locked, shot_count=len(completed), position=position,
+                paused=paused, ended=ended, view_mode=view_mode,
+                fullscreen=fullscreen,
             ),
+            view_mode=view_mode, min_player_h=player_min_h,
         )
 
     def seek(delta_seconds):
@@ -2389,6 +2588,24 @@ def main():
         acquisition_ready_frame = frame_idx + max(5, int(round(0.15 * src_fps)))
         ended = False
         step = True          # decode one frame, so a paused window updates
+
+    def switch_view(target):
+        """Select one full-size display or the original four-panel grid."""
+        nonlocal view_mode, panel_w, player_min_h, grid_h
+        view_mode = "player" if target == "original" else target
+        panel_w = fitted_panel_width(view_mode)
+        player_min_h = (
+            min(MIN_PLAYER_H, args.max_h) if
+            view_mode != "grid" and requested_panel_w >= 320 and
+            args.max_h > 0 else 0
+        )
+        grid_h = ((2 if view_mode == "grid" else 1) *
+                  int(ph * panel_w / pw))
+        if view_mode != "grid":
+            grid_h = max(grid_h, player_min_h)
+        if not fullscreen:
+            columns = 2 if view_mode == "grid" else 1
+            cv2.resizeWindow(win, columns * panel_w + RAIL_W, grid_h)
 
     while True:
         processed_frame = False
@@ -2557,6 +2774,7 @@ def main():
                                 pair_threshold,
                             ))
 
+                    raw_candidates = list(candidates)
                     ranked = rank_candidates(candidates, track, params, pred)
                     best = ranked[0] if track is None and ranked else None
                     if track is not None:
@@ -2585,13 +2803,25 @@ def main():
                                  ))
                                 for candidate in ranked[:5]
                             ]
+                            rejected_preview = [
+                                (round(candidate.cx, 1), round(candidate.cy, 1),
+                                 round(candidate.area, 1),
+                                 round(candidate.aspect, 2),
+                                 round(candidate.strength, 1),
+                                 candidate.threshold,
+                                 candidate_continues_flight(
+                                     track, candidate, frame_idx))
+                                for candidate in raw_candidates
+                                if candidate not in ranked
+                            ][:5]
                             chosen = (None if best is None else
                                       (round(best.cx, 1), round(best.cy, 1),
                                        round(best.strength, 1)))
                             print(
                                 f"frame {frame_idx}: pred=({predicted[0]:.1f},"
                                 f"{predicted[1]:.1f}) rms={fit_rms:.1f} "
-                                f"miss={track.misses} candidates={preview} "
+                                f"miss={track.misses} roi={search_roi} "
+                                f"candidates={preview} rejected={rejected_preview} "
                                 f"chosen={chosen}"
                             )
 
@@ -2684,7 +2914,7 @@ def main():
                                 print(f"track confirmed at frame {frame_idx} "
                                       f"from {len(observations)} observations "
                                       f"v={np.hypot(*track.velocity):.1f} "
-                                      f"path={[(round(o.cx), round(o.cy), round(o.aspect, 1)) for o in observations]}")
+                                      f"path={[(round(o.cx), round(o.cy), round(o.aspect, 1), round(o.motion_strength, 1), round(o.motion_fraction, 2)) for o in observations]}")
 
                     full_mask = np.zeros(gray.shape, np.uint8)
                     if search_roi is not None and mask.size > 1:
@@ -2754,6 +2984,17 @@ def main():
         # waitKeyEx, not waitKey: the arrow keys carry codes above 0xFF that
         # the mask used for letters would fold onto unrelated ASCII.
         raw = cv2.waitKeyEx(wait_ms if not paused else 30)
+        action = rail.consume_action()
+        action_keys = {
+            "back": ord("j"), "toggle_pause": ord(" "),
+            "forward": ord("l"), "restart": ord("r"),
+            "fullscreen": ord("f"), "next_view": ord("v"),
+            "view_player": ord("1"),
+            "view_previous": ord("2"), "view_residual": ord("3"),
+            "view_gray": ord("4"), "view_grid": ord("5"),
+        }
+        if action in action_keys:
+            raw = action_keys[action]
         if is_file and raw in SEEK_BACK_KEYS:
             seek(-SEEK_SECONDS)
             continue
@@ -2765,6 +3006,27 @@ def main():
             break
         if key == ord(" "):
             paused = not paused
+        elif key == ord("f"):
+            fullscreen = not fullscreen
+            cv2.setWindowProperty(
+                win, cv2.WND_PROP_FULLSCREEN,
+                cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL,
+            )
+            if not fullscreen:
+                columns = 2 if view_mode == "grid" else 1
+                cv2.resizeWindow(
+                    win, columns * panel_w + RAIL_W, grid_h
+                )
+        elif key == ord("v"):
+            view_order = ("player", "previous", "residual", "gray", "grid")
+            current = "player" if view_mode == "original" else view_mode
+            switch_view(view_order[(view_order.index(current) + 1) %
+                                   len(view_order)])
+        elif key in map(ord, "12345"):
+            switch_view({
+                ord("1"): "player", ord("2"): "previous",
+                ord("3"): "residual", ord("4"): "gray", ord("5"): "grid",
+            }[key])
         elif key == ord("."):
             step = True
         elif key == ord("j") and is_file:
@@ -2790,7 +3052,10 @@ def main():
             manual_mode = not manual_mode
             if manual_mode:
                 selection = cv2.selectROI(win, composite, showCrosshair=True)
-                roi = composite_to_frame_roi(selection, frame.shape, panel_w)
+                roi = composite_to_frame_roi(
+                    selection, frame.shape, panel_w, view_mode,
+                    player_min_h,
+                )
                 manual_mode = roi is not None
             else:
                 roi = None

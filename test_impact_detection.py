@@ -126,6 +126,21 @@ class WobbleImpactTests(unittest.TestCase):
         self.assertIsNotNone(landing)
         np.testing.assert_allclose(landing, pivot, atol=4)
 
+    def test_resampled_short_shaft_with_fixed_pivot_confirms_landing(self):
+        """A visible shaft need not be almost as long as the search radius."""
+        track = self.flight()
+        pivot = (120, 80)
+        landing = None
+        for frame, free in zip((12, 14, 16, 18),
+                               ((44, 55), (40, 70), (40, 90), (45, 107))):
+            difference = self.line(free, pivot)
+            landing = track.observe_impact_wobble(
+                difference, difference, 30, self.params, frame
+            )
+        self.assertTrue(track.wobble_confirmed)
+        self.assertIsNotNone(landing)
+        np.testing.assert_allclose(landing, pivot, atol=6)
+
     def test_static_edge_is_not_wobble(self):
         track = self.flight()
         difference = self.line((40, 60), (120, 80))
@@ -217,6 +232,12 @@ class ImpactReferenceLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(9, int(residual[60, 60]))
         self.assertEqual(0, int(residual[0, 0]))
+
+    def test_reference_keeps_room_for_a_shaft_rotating_around_impact(self):
+        track = tracker.Track(60, 60, velocity=(5, 0), frame_idx=10)
+        track.remember_impact_background(self.gray, self.params)
+        self.assertEqual((20, 20, 101, 101),
+                         track.impact_references[0].bounds)
 
     def test_reference_stays_fixed_during_missing_frames(self):
         track = tracker.Track(60, 60, velocity=(5, 0), frame_idx=10)
