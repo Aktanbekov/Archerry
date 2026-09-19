@@ -3,8 +3,8 @@
 Four-panel trajectory and impact tracker for fast, small objects.
 
 Panels:
-  [ original + overlay ] [ stabilised background ]
-  [ residual, brightened ] [ gray frame N ]
+  [ original + overlay ] [ stabilised previous frame ]
+  [ residual, display-brightened ] [ gray frame N ]
 
 Detection uses a stabilised, slowly-updated background rather than a plain
 frame-to-frame absolute difference.  That distinction is important: a plain
@@ -18,6 +18,10 @@ Keys:
   c      lock onto the current best candidate
   d      cancel lock, return to auto-scan
   .      step one frame (while paused)
+  j / l  seek 5 seconds back / forward (arrow keys do the same)
+  f      toggle full screen
+  v      cycle through the four displays and the diagnostic grid
+  1-4    show original, previous, residual or grayscale full size
   r      restart the clip from the first frame
   s      save the current 4-panel composite to disk
   q      quit
@@ -99,8 +103,17 @@ TRACKBARS = [
     ("search_px", 400),
 ]
 
-PANEL_W = 640   # default width of each panel in the composite
-RAIL_W = 320    # width of the control column beside the panels
+PANEL_W = 960   # large primary view; diagnostics are fitted to the same height
+RAIL_W = 400    # wide enough for readable controls on a laptop display
+DEFAULT_WINDOW_H = 900
+MIN_PLAYER_H = 720
+
+SEEK_SECONDS = 5.0
+# waitKeyEx codes for the arrow keys. highgui reports them differently per
+# backend -- Cocoa hands back the NSEvent function-key codes, GTK the keysyms,
+# Qt its own -- and none of them survive the & 0xFF mask used for letters.
+SEEK_BACK_KEYS = frozenset({63234, 65361, 2424832})
+SEEK_FORWARD_KEYS = frozenset({63235, 65363, 2555904})
 
 
 # --------------------------------------------------------------------------
@@ -393,6 +406,25 @@ def angle_difference(a, b):
     return abs((a - b + 90.0) % 180.0 - 90.0)
 
 
+def is_duplicate_frame(previous, current, level=12, tolerance=8):
+    """True when this frame carries no new image content at all.
+
+    Phone slow-motion exports, screen recordings and anything conformed from
+    a lower capture rate repeat each image: session05 is a 30fps file whose
+    frames only change every second frame.  A repeat is not a frame in which
+    the arrow held still -- it is not a frame at all -- so counting it as a
+    missed detection halves the observations a flight can offer and starts
+    the impact clock twice as fast as it should run.
+
+    Real content is unmistakable here: a repeat differs by nothing but codec
+    noise, while even a small, distant arrow lights up hundreds of pixels.
+    """
+    if previous is None or current is None or previous.shape != current.shape:
+        return False
+    difference = cv2.absdiff(previous, current)
+    return cv2.countNonZero((difference > level).view(np.uint8)) <= tolerance
+
+
 def content_bounds(gray, level=8):
     """
     Locate the real picture inside a padded frame, as (x0, y0, x1, y1).
@@ -600,7 +632,30 @@ class TrajectoryAcquirer:
         self.hypotheses = [h.transformed(matrix) for h in self.hypotheses]
 
     @staticmethod
-    def _transition(tracklet, cand, frame, min_speed, max_speed, diag):
+    def _still_occupied(observed, last, moved):
+        """True when the previous observation's position is still lit up.
+
+        An object cannot be in two places at once.  Any row of stationary
+        blobs -- a wind-shaken guy rope broken into pieces by thresholding, a
+        fence line, a row of stakes -- otherwise chains into a convincing
+        "fast" path simply by choosing a different blob on each frame, and
+        that is by far the most common way a static scene manufactures
+        confident-looking flights.  A real arrow leaves its old position
+        dark; what lingers there is a fading residual ghost, measurably
+        weaker than the signal that was recorded at that spot a frame ago,
+        while a static structure is still just as bright as before.
+        """
+        radius = max(8.0, 0.35 * moved)
+        floor = 0.75 * max(last.strength, 1.0)
+        return any(
+            other.strength >= floor and
+            np.hypot(other.cx - last.cx, other.cy - last.cy) <= radius
+            for other in observed
+        )
+
+    @staticmethod
+    def _transition(tracklet, cand, frame, min_speed, max_speed, diag,
+                    observed=()):
         last = tracklet.observations[-1]
         dt = frame - last.frame
         if not 1 <= dt <= 2:
@@ -608,6 +663,9 @@ class TrajectoryAcquirer:
         dx, dy = cand.cx - last.cx, cand.cy - last.cy
         speed = float(np.hypot(dx, dy) / dt)
         if speed < min_speed or speed > min(max_speed, 0.8 * diag):
+            return None
+        if TrajectoryAcquirer._still_occupied(observed, last,
+                                              float(np.hypot(dx, dy))):
             return None
         move_angle = float(np.degrees(np.arctan2(dy, dx)))
         current_axis_error = angle_difference(cand.angle, move_angle)
@@ -660,7 +718,13 @@ class TrajectoryAcquirer:
         # a letterbox/cut seam cannot crowd every real arrow out of the beam.
         high_signal = [
             c for c in candidates
-            if c.strength >= max(32.0, 2.0 * max(c.threshold, 1))
+            # A dark shaft against a dark backstop can be a coherent, strongly
+            # elongated residual without ever reaching the old absolute
+            # intensity floor of 32.  Geometry across three observations does
+            # the real acquisition filtering, so keep those lower-contrast
+            # candidates in the beam instead of discarding the arrow before
+            # trajectory confirmation has a chance to evaluate it.
+            if c.strength >= max(20.0, 1.50 * max(c.threshold, 1))
         ]
         ranked = sorted(
             high_signal,
@@ -673,7 +737,8 @@ class TrajectoryAcquirer:
         for hypothesis in self.hypotheses:
             for cand in ranked:
                 penalty = self._transition(hypothesis, cand, frame,
-                                           min_speed, max_speed, diag)
+                                           min_speed, max_speed, diag,
+                                           candidates)
                 if penalty is None:
                     continue
                 extended.append(Tracklet(
@@ -757,6 +822,7 @@ class Track:
         self.max_recoveries = int(max_recoveries)
         self.last_was_recovery = False
         self.confirmed = False
+        self.weak_acquisition = False
         self.impact_search = False
         self.impact_start_frame = None
         # Map the first missing frame (the reported impact frame) into the
@@ -764,6 +830,16 @@ class Track:
         self.impact_camera_transform = None
         self.impact_residuals = deque(maxlen=8)
         self.impact_references = deque(maxlen=3)
+        self.impact_structure = None
+        # A freshly embedded arrow often swings through a large angle for a
+        # fraction of a second. It is not pixel-persistent, but one endpoint
+        # (the impact point) is. Keep those short line observations separate
+        # from flight history so oscillation cannot pull the Kalman track away.
+        self.impact_wobble_observations = deque(maxlen=12)
+        self.wobble_confirmed = False
+        # Landing points proposed by the persistence search, kept so that a
+        # one-frame coincidence cannot pass for an embedded arrow.
+        self.landing_hits = deque(maxlen=3)
 
     @classmethod
     def from_observations(cls, observations, allow_frame_holds=False,
@@ -793,6 +869,14 @@ class Track:
         track.last_box = last.box
         track.last_angle = last.angle
         track.confirmed = True
+        # Preserve the stricter, proven acquisition standard as a confidence
+        # flag. Lower-contrast tracks are allowed to form so the 4:36 arrow is
+        # not discarded, but they need independent wobble confirmation before
+        # they are reportable as shots.
+        track.weak_acquisition = any(
+            o.strength < max(32.0, 2.0 * max(o.threshold, 1))
+            for o in observations
+        )
         return track
 
     def predict(self):
@@ -837,6 +921,10 @@ class Track:
         self.impact_search = False
         self.impact_start_frame = None
         self.impact_camera_transform = None
+        self.impact_structure = None
+        self.impact_wobble_observations.clear()
+        self.wobble_confirmed = False
+        self.landing_hits.clear()
         if len(self.history) > 120:
             self.history.pop(0)
             self.tip_history.pop(0)
@@ -930,6 +1018,18 @@ class Track:
         velocity = (float(np.polyval(deriv_x, t)),
                     float(np.polyval(deriv_y, t)))
         rms = float(np.sqrt(np.mean(errors * errors))) if len(errors) else 0.0
+        # Perspective makes an approaching target shrink the image velocity
+        # sharply. A quadratic fitted through that deceleration eventually
+        # turns around and predicts the arrow flying backwards. Continue along
+        # its last measured segment when the fit reverses; a reversed forecast
+        # must never move the search box away from an otherwise valid arrow.
+        last_dt = max(1, self.frame_history[-1] - self.frame_history[-2])
+        recent = (points[-1] - points[-2]) / last_dt
+        displacement = np.asarray(pred) - points[-1]
+        if degree == 2 and (np.dot(velocity, recent) <= 0 or
+                            np.dot(displacement, recent) < 0):
+            velocity = tuple(map(float, recent))
+            pred = tuple(map(float, points[-1] + max(0.0, t) * recent))
         return pred, velocity, rms
 
     def measurement_is_flight(self, cand, frame_idx):
@@ -1011,6 +1111,8 @@ class Track:
             self.impact_start_frame = int(frame_idx)
             self.impact_camera_transform = np.eye(3, dtype=np.float64)
             self.impact_residuals.clear()
+            self.impact_wobble_observations.clear()
+            self.wobble_confirmed = False
 
     def add_impact_residual(self, residual):
         self.impact_residuals.append(residual.copy())
@@ -1019,7 +1121,13 @@ class Track:
         """Retain a small prearrival view of the upcoming landing region."""
         x, y = self.last_measurement
         vx, vy = self.measured_velocity
-        radius = max(float(params["search_px"]), 3.0 * np.hypot(vx, vy))
+        # Preserve enough prearrival context for the whole shaft after impact,
+        # not only for its incoming centroid. A long arrow can pivot roughly
+        # 90 degrees around the embedded tip; session05's shaft consequently
+        # extends well outside the old one-search-radius crop even though its
+        # pivot is exactly where the flight predicts.
+        radius = max(2.0 * float(params["search_px"]),
+                     4.0 * np.hypot(vx, vy))
         h, w = aligned_previous.shape[:2]
         x0, y0 = max(0, int(x - radius)), max(0, int(y - radius))
         x1, y1 = min(w, int(x + radius + 1)), min(h, int(y + radius + 1))
@@ -1033,10 +1141,219 @@ class Track:
             return fallback, threshold
         reference = self.impact_references[0]
         difference = reference.residual(gray)
+        # Absolute differencing alone also highlights an arrow that existed in
+        # the reference and has since left. A landed shaft introduces edges in
+        # the current image; a disappeared shaft over a flat current patch does
+        # not. Retain changes next to current-frame structure and suppress the
+        # latter before it can look like a new persistent landing.
+        local_detail = cv2.morphologyEx(
+            gray, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8)
+        )
+        structured = cv2.dilate(
+            (local_detail >= max(3, int(round(0.12 * threshold)))).astype(np.uint8),
+            np.ones((3, 3), np.uint8),
+        )
+        self.impact_structure = structured
         local_threshold = adaptive_diff_threshold(
             difference, reference.bounds, threshold
         )
         return difference, local_threshold
+
+    @staticmethod
+    def _line_support(image, p1, p2, threshold, thickness=3):
+        """Return thresholded support and robust strength along a segment."""
+        sample = np.zeros(image.shape[:2], np.uint8)
+        cv2.line(sample, tuple(np.int32(p1)), tuple(np.int32(p2)), 255,
+                 max(1, int(thickness)))
+        values = image[sample != 0]
+        if not values.size:
+            return 0.0, 0.0
+        return (float(np.mean(values >= threshold)),
+                float(np.percentile(values, 85)))
+
+    def observe_impact_wobble(self, pair_diff, impact_diff, threshold, params,
+                              frame_idx, debug=False):
+        """Confirm an embedded arrow from a stable pivot and swinging shaft.
+
+        A hard impact can rotate the shaft 40--90 degrees, so its post-impact
+        axis need not agree with the incoming trajectory. The mechanically
+        meaningful invariant is instead the embedded endpoint: it remains in
+        place while the free endpoint and shaft angle visibly oscillate.
+        """
+        if self.wobble_confirmed or not self.tip_history:
+            return None
+        if pair_diff.shape != impact_diff.shape:
+            return None
+
+        origin = np.float32(self.tip_history[-1])
+        vx, vy = self.measured_velocity
+        speed = float(np.hypot(vx, vy))
+        if speed < 1.0:
+            return None
+        direction = np.float32([vx, vy]) / speed
+        expected = origin + 0.35 * speed * direction
+        radius = max(1.5 * float(params["search_px"]), 3.0 * speed)
+        h, w = pair_diff.shape[:2]
+        x0 = max(0, int(np.floor(expected[0] - radius)))
+        y0 = max(0, int(np.floor(expected[1] - radius)))
+        x1 = min(w, int(np.ceil(expected[0] + radius + 1)))
+        y1 = min(h, int(np.ceil(expected[1] + radius + 1)))
+        if x1 <= x0 or y1 <= y0:
+            return None
+
+        # Propose the complete shaft from the prearrival difference. Taking the
+        # per-pixel minimum with pairwise motion before Hough detection breaks a
+        # rotating shaft into its old and new halves, so neither half is long
+        # enough to become a line. Pairwise support is still mandatory below;
+        # it validates each proposal and rejects static background edges.
+        local = impact_diff[y0:y1, x0:x1]
+        line_threshold = max(8, int(round(0.62 * threshold)))
+        binary = (local >= line_threshold).astype(np.uint8) * 255
+        binary = cv2.morphologyEx(
+            binary, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)
+        )
+        # Near impact the shaft is no longer a long motion-blurred streak. It
+        # can be only a quarter of the ordinary search radius after resampling,
+        # especially when it turns almost perpendicular to the incoming path.
+        # The stable-pivot checks below supply the precision; demanding a
+        # 40-pixel Hough segment here made session05's clearly visible shaft
+        # disappear between flight tracking and impact confirmation.
+        min_length = max(16, int(round(0.24 * params["search_px"])))
+        lines = cv2.HoughLinesP(
+            binary, 1, np.pi / 360.0,
+            threshold=max(8, int(round(0.18 * min_length))),
+            minLineLength=min_length,
+            maxLineGap=max(6, int(round(0.14 * params["search_px"]))),
+        )
+
+        previous_pivot = None
+        if self.impact_wobble_observations:
+            previous_pivot = np.median(
+                np.float32([item[1]
+                            for item in self.impact_wobble_observations]), axis=0
+            )
+        candidates = []
+        if lines is not None:
+            pivot_limit = max(0.70 * params["search_px"], 1.15 * speed)
+            strength_limit = max(15.0, 1.10 * threshold)
+            for lx1, ly1, lx2, ly2 in np.asarray(lines).reshape(-1, 4):
+                p1 = np.float32([lx1 + x0, ly1 + y0])
+                p2 = np.float32([lx2 + x0, ly2 + y0])
+                length = float(np.linalg.norm(p2 - p1))
+                if length < min_length:
+                    continue
+                if np.linalg.norm(p2 - expected) < np.linalg.norm(p1 - expected):
+                    pivot, free = p2, p1
+                else:
+                    pivot, free = p1, p2
+                pivot_error = float(np.linalg.norm(pivot - expected))
+                if pivot_error > pivot_limit:
+                    continue
+                pair_support, pair_strength = self._line_support(
+                    pair_diff, free, pivot, line_threshold
+                )
+                impact_support, impact_strength = self._line_support(
+                    impact_diff, free, pivot, line_threshold
+                )
+                if (min(pair_support, impact_support) < 0.38 or
+                        min(pair_strength, impact_strength) < strength_limit):
+                    continue
+                association = (float(np.linalg.norm(pivot - previous_pivot))
+                               if previous_pivot is not None else 0.0)
+                angle = float(np.degrees(np.arctan2(
+                    free[1] - pivot[1], free[0] - pivot[0]
+                )))
+                score = (pivot_error + 0.55 * association - 0.08 * length
+                         - 10.0 * min(pair_support, impact_support))
+                candidates.append((score, pivot, free, angle, length))
+
+        if debug:
+            summary = [
+                (round(float(item[1][0])), round(float(item[1][1])),
+                 round(float(item[3]), 1), round(float(item[4])),
+                 round(float(item[0]), 1))
+                for item in sorted(candidates, key=lambda x: x[0])[:4]
+            ]
+            print(f"frame {frame_idx}: wobble expected="
+                  f"({expected[0]:.1f},{expected[1]:.1f}) "
+                  f"threshold={line_threshold} "
+                  f"lines={0 if lines is None else len(lines)} "
+                  f"candidates={summary}")
+
+        if candidates:
+            _, pivot, free, angle, length = min(candidates, key=lambda x: x[0])
+            if (self.impact_wobble_observations and
+                    int(frame_idx) - self.impact_wobble_observations[-1][0] > 3):
+                self.impact_wobble_observations.clear()
+            self.impact_wobble_observations.append(
+                (int(frame_idx), tuple(map(float, pivot)),
+                 tuple(map(float, free)), angle, length)
+            )
+        elif (self.impact_wobble_observations and
+              int(frame_idx) - self.impact_wobble_observations[-1][0] > 3):
+            self.impact_wobble_observations.clear()
+
+        observations = list(self.impact_wobble_observations)
+        if len(observations) < 4 or observations[-1][0] - observations[0][0] < 5:
+            return None
+        pivots = np.float32([item[1] for item in observations])
+        frees = np.float32([item[2] for item in observations])
+        pivot_center = np.median(pivots, axis=0)
+        pivot_spread = float(np.max(
+            np.linalg.norm(pivots - pivot_center, axis=1)
+        ))
+        free_spread = float(np.max(
+            np.linalg.norm(frees[:, None, :] - frees[None, :, :], axis=2)
+        ))
+        angles = np.radians(np.float32([item[3] for item in observations]) * 2.0)
+        unwrapped = np.unwrap(angles) * 0.5
+        angle_span = float(np.degrees(unwrapped.max() - unwrapped.min()))
+        median_length = float(np.median([item[4] for item in observations]))
+        # Hough segments stop a little short when the shaft fades against the
+        # target. At 1080p that made the apparent endpoint wander about 20 px
+        # even though the physical pivot was fixed. This tolerance is still
+        # much smaller than the required free-end sweep below.
+        if (pivot_spread > max(12.0, 0.30 * params["search_px"]) or
+                # The visible shaft in session05 is about 0.8 of the search
+                # radius after resampling. Stable pivot and free-end motion are
+                # the actual impact evidence; tying length almost one-for-one
+                # to a search tuning knob rejected that valid observation.
+                median_length < 0.70 * params["search_px"] or
+                free_spread < max(18.0, 0.12 * median_length) or
+                angle_span < 4.0):
+            return None
+        self.wobble_confirmed = True
+        # Later swings expose the embedded endpoint more clearly than the first
+        # blurred impact frame, so report the robust center of the latest three.
+        pivot = np.median(pivots[-3:], axis=0)
+        return tuple(map(float, pivot))
+
+    def stable_landing(self, point, frame_idx, params):
+        """Hold a proposed landing until the same point is found again.
+
+        The persistence search runs on every frame of a second-long impact
+        window, so it gets dozens of attempts to find something in the
+        forward corridor; backstop texture, foliage and the shadow of the
+        arrow that is already there will eventually supply one of them.  An
+        arrow genuinely embedded in the target is different in kind: it is
+        found again, within a few pixels, frame after frame.
+        """
+        if point is None:
+            return None
+        if (self.landing_hits and
+                int(frame_idx) - self.landing_hits[-1][0] > 4):
+            self.landing_hits.clear()
+        self.landing_hits.append(
+            (int(frame_idx), float(point[0]), float(point[1]))
+        )
+        if len(self.landing_hits) < self.landing_hits.maxlen:
+            return None
+        points = np.float32([[x, y] for _, x, y in self.landing_hits])
+        centre = np.median(points, axis=0)
+        spread = float(np.max(np.linalg.norm(points - centre, axis=1)))
+        if spread > max(6.0, 0.10 * float(params["search_px"])):
+            return None
+        return tuple(map(float, centre))
 
     def persistent_impact(self, threshold, params, frame_shape):
         """Find a stable new shaft/change in a forward trajectory corridor."""
@@ -1117,6 +1434,38 @@ class Track:
                             detect["thresh"]) < 0.6
                     for frame in list(self.impact_residuals)[-2:]):
                 continue
+            if self.impact_structure is not None:
+                current_structure = self.impact_structure[
+                    by:by + bh, bx:bx + bw
+                ][support]
+                if (not current_structure.size or
+                        np.mean(current_structure != 0) < 0.20):
+                    continue
+            if not compact:
+                # Per-pixel overlap can make a slowly translating shaft look
+                # persistent. Measure its forward endpoint in each residual;
+                # a true landing is stable, while a still-flying shaft keeps
+                # advancing even when most of its body overlaps frame-to-frame.
+                margin = max(3, int(round(0.08 * params["search_px"])))
+                rx0, ry0 = max(0, bx - margin), max(0, by - margin)
+                rx1 = min(frame_shape[1], bx + bw + margin)
+                ry1 = min(frame_shape[0], by + bh + margin)
+                endpoints = []
+                for frame in self.impact_residuals:
+                    ys, xs = np.nonzero(
+                        frame[ry0:ry1, rx0:rx1] > detect["thresh"]
+                    )
+                    if len(xs) < 3:
+                        continue
+                    points = np.column_stack((xs + rx0, ys + ry0)).astype(
+                        np.float32
+                    )
+                    endpoints.append(float(np.percentile(points @ direction,
+                                                         95)))
+                if (len(endpoints) >= 4 and
+                        max(endpoints) - min(endpoints) >
+                        max(3.0, 0.04 * params["search_px"])):
+                    continue
             expected_error = float(np.linalg.norm(tip - expected))
             if expected_error > max(0.45 * params["search_px"], 1.8 * speed):
                 continue
@@ -1155,6 +1504,30 @@ class Track:
         self.history = warp_points(self.history)
         self.tip_history = warp_points(self.tip_history)
         self.last_measurement = self.history[-1]
+        if self.impact_wobble_observations:
+            transformed = deque(maxlen=self.impact_wobble_observations.maxlen)
+            for frame, pivot, free, _, _ in self.impact_wobble_observations:
+                points = cv2.transform(
+                    np.float32([pivot, free]).reshape(-1, 1, 2), matrix
+                ).reshape(-1, 2)
+                axis = points[1] - points[0]
+                transformed.append((
+                    frame, tuple(map(float, points[0])),
+                    tuple(map(float, points[1])),
+                    float(np.degrees(np.arctan2(axis[1], axis[0]))),
+                    float(np.linalg.norm(axis)),
+                ))
+            self.impact_wobble_observations = transformed
+        if self.landing_hits:
+            hit_points = cv2.transform(
+                np.float32([[x, y] for _, x, y in self.landing_hits]
+                           ).reshape(-1, 1, 2), matrix
+            ).reshape(-1, 2)
+            self.landing_hits = deque(
+                ((frame, float(p[0]), float(p[1]))
+                 for (frame, _, _), p in zip(self.landing_hits, hit_points)),
+                maxlen=self.landing_hits.maxlen,
+            )
         for reference in self.impact_references:
             reference.apply_affine(matrix)
         if self.impact_residuals:
@@ -1164,6 +1537,12 @@ class Track:
                                 borderMode=cv2.BORDER_CONSTANT)
                  for mask in self.impact_residuals),
                 maxlen=self.impact_residuals.maxlen,
+            )
+        if self.impact_structure is not None:
+            self.impact_structure = cv2.warpAffine(
+                self.impact_structure, matrix,
+                (self.impact_structure.shape[1], self.impact_structure.shape[0]),
+                flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT,
             )
         if self.last_box is not None:
             x, y, w, h = self.last_box
@@ -1293,8 +1672,11 @@ def rank_candidates(candidates, track, params, pred):
     scored = []
     for cand in candidates:
         distance = float(np.hypot(cand.cx - px, cand.cy - py))
-        if distance > gate:
-            continue
+        # Distance orders candidates; it must not discard a measurement before
+        # the time-aware trajectory check in candidate_continues_flight().
+        # A decelerating arrow (especially with repeated source frames) can
+        # trail the extrapolation while still lying on the measured flight.
+        # The search ROI and trajectory corridor provide the spatial gates.
         size_penalty = 0.0
         if track.last_box is not None:
             previous_area = max(track.last_box[2] * track.last_box[3], 1)
@@ -1382,11 +1764,30 @@ def panel_scale(width, panel_w):
     return max(1.0, width / float(panel_w))
 
 
+def wheel_delta(flags):
+    """
+    Signed wheel notches out of a mouse-callback flags word.
+
+    highgui packs the delta into the high 16 bits as a signed short.  The C++
+    getMouseWheelDelta() helper that unpacks it is not exposed in the Python
+    bindings, so unpack it here.
+    """
+    delta = (int(flags) >> 16) & 0xFFFF
+    return delta - 0x10000 if delta >= 0x8000 else delta
+
+
+def clock(seconds):
+    """Seconds as m:ss.t, for the rail's position readout."""
+    seconds = max(0.0, float(seconds))
+    return f"{int(seconds) // 60}:{seconds % 60:04.1f}"
+
+
 def label(img, text, colour=(255, 255, 255), sc=1.0):
-    cv2.rectangle(img, (0, 0), (img.shape[1], int(30 * sc)), (0, 0, 0), -1)
-    cv2.putText(img, text, (int(10 * sc), int(21 * sc)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, colour,
-                max(1, int(1.5 * sc)), cv2.LINE_AA)
+    """Draw a panel title that stays legible after a high-resolution resize."""
+    cv2.rectangle(img, (0, 0), (img.shape[1], int(42 * sc)), (8, 8, 8), -1)
+    cv2.putText(img, text, (int(14 * sc), int(29 * sc)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.72 * sc, colour,
+                max(1, int(2 * sc)), cv2.LINE_AA)
     return img
 
 
@@ -1437,6 +1838,18 @@ def draw_marks(img, track, cand, roi, locked, streak_line, sc,
             cv2.circle(img, (tx, ty), max(4, int(5 * sc)),
                        (255, 80, 255), -1, cv2.LINE_AA)
 
+        # A pivoted arrow is no longer a valid flight correction, but it is
+        # still being observed by the impact detector. Show that provisional
+        # evidence while the stable-pivot confirmation accumulates instead of
+        # leaving the display frozen on the last in-flight point.
+        if track.impact_wobble_observations:
+            _, pivot, free, _, _ = track.impact_wobble_observations[-1]
+            pivot = tuple(np.int32(pivot))
+            free = tuple(np.int32(free))
+            cv2.line(img, free, pivot, (0, 220, 255), th, cv2.LINE_AA)
+            cv2.circle(img, pivot, max(5, int(6 * sc)),
+                       (0, 220, 255), th, cv2.LINE_AA)
+
     if streak_line is not None:
         x1, y1, x2, y2 = streak_line
         cv2.line(img, (x1, y1), (x2, y2), (255, 120, 255), th, cv2.LINE_AA)
@@ -1472,13 +1885,14 @@ def draw_marks(img, track, cand, roi, locked, streak_line, sc,
 class Slider:
     """One control in the rail. `track` is its hit box, filled in by draw()."""
 
-    __slots__ = ("key", "label", "lo", "hi", "value", "track")
+    __slots__ = ("key", "label", "lo", "hi", "value", "track", "groove")
 
     def __init__(self, key, label, lo, hi, value):
         self.key, self.label = key, label
         self.lo, self.hi = lo, hi
         self.value = int(value)
-        self.track = None
+        self.track = None      # grab area: the whole row
+        self.groove = None     # the bar itself, where a click jumps the knob
 
     def set_from_x(self, x):
         if self.track is None:
@@ -1504,6 +1918,8 @@ class ControlRail:
         self.sliders = [Slider(k, k, 0, hi, params[k]) for k, hi in specs]
         self.sliders.append(Slider("speed", "speed %", 5, 200, speed))
         self.dragging = None
+        self.buttons = []
+        self.pending_action = None
 
     def value(self, key):
         for s in self.sliders:
@@ -1512,19 +1928,48 @@ class ControlRail:
         raise KeyError(key)
 
     # -- interaction -------------------------------------------------------
+    def _hit(self, rx, y):
+        for s in self.sliders:
+            if s.track is None:
+                continue
+            x0, y0, x1, y1 = s.track
+            if x0 - 12 <= rx <= x1 + 12 and y0 <= y <= y1:
+                return s
+        return None
+
     def on_mouse(self, event, x, y, flags, _param=None):
         rx = x - self.origin_x
         if event == cv2.EVENT_LBUTTONDOWN:
             if rx < 0:
                 return
-            for s in self.sliders:
-                if s.track is None:
-                    continue
-                x0, y0, x1, y1 = s.track
-                if x0 - 12 <= rx <= x1 + 12 and y0 <= y <= y1:
-                    self.dragging = s
-                    s.set_from_x(rx)
+            for action, (x0, y0, x1, y1) in self.buttons:
+                if x0 <= rx <= x1 and y0 <= y <= y1:
+                    self.pending_action = action
                     return
+            s = self._hit(rx, y)
+            if s is not None:
+                self.dragging = s
+                # Clicking the bar jumps the knob there; grabbing the row by
+                # its label starts a drag without throwing the value to the
+                # far left first.
+                if s.groove is not None and s.groove[1] <= y <= s.groove[3]:
+                    s.set_from_x(rx)
+            return
+        elif event in (cv2.EVENT_MOUSEWHEEL, cv2.EVENT_MOUSEHWHEEL):
+            # The window is usually displayed scaled down, which makes the
+            # knob a small target; the wheel nudges whichever row the pointer
+            # is over instead of asking for a precise drag.
+            if rx < 0:
+                return
+            s = self._hit(rx, y)
+            delta = wheel_delta(flags)
+            if s is None or not delta:
+                return
+            nudge = max(1, (s.hi - s.lo) // 50)
+            if delta < 0:
+                nudge = -nudge
+            s.value = int(min(s.hi, max(s.lo, s.value + nudge)))
+            return
         elif event == cv2.EVENT_MOUSEMOVE and self.dragging is not None:
             if flags & cv2.EVENT_FLAG_LBUTTON:
                 self.dragging.set_from_x(rx)
@@ -1533,79 +1978,177 @@ class ControlRail:
         elif event == cv2.EVENT_LBUTTONUP:
             self.dragging = None
 
+    def consume_action(self):
+        action, self.pending_action = self.pending_action, None
+        return action
+
     # -- rendering ---------------------------------------------------------
     def _row(self, img, s, y, pad):
         w = self.width - 2 * pad
-        cv2.putText(img, s.label, (pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44,
-                    (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.putText(img, s.label, (pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.56,
+                    (232, 232, 232), 1, cv2.LINE_AA)
         val = str(s.value)
-        (tw, _), _ = cv2.getTextSize(val, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+        (tw, _), _ = cv2.getTextSize(val, cv2.FONT_HERSHEY_SIMPLEX, 0.56, 1)
         cv2.putText(img, val, (pad + w - tw, y), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.44, (0, 220, 255), 1, cv2.LINE_AA)
-        ty = y + 13
+                    0.56, (40, 230, 255), 1, cv2.LINE_AA)
+        ty = y + 15
         x0, x1 = pad, pad + w
-        cv2.rectangle(img, (x0, ty), (x1, ty + 6), (62, 62, 62), -1)
+        cv2.rectangle(img, (x0, ty), (x1, ty + 8), (72, 72, 72), -1)
         span = float(s.hi - s.lo) or 1.0
         kx = int(x0 + (s.value - s.lo) / span * (x1 - x0))
-        cv2.rectangle(img, (x0, ty), (kx, ty + 6), (0, 140, 190), -1)
-        cv2.circle(img, (kx, ty + 3), 7, (0, 220, 255), -1)
-        cv2.circle(img, (kx, ty + 3), 7, (25, 25, 25), 1)
-        s.track = (x0, ty - 9, x1, ty + 15)
-        return ty + 32
+        cv2.rectangle(img, (x0, ty), (kx, ty + 8), (0, 158, 210), -1)
+        cv2.circle(img, (kx, ty + 4), 8, (40, 230, 255), -1)
+        cv2.circle(img, (kx, ty + 4), 8, (25, 25, 25), 1)
+        # Hit box covers the whole row, label included, not just the groove:
+        # the composite is typically shown scaled down, so a 24px band can be
+        # a handful of screen pixels.  The next row's label sits at ty + 32,
+        # so this stays clear of it.
+        s.groove = (x0, ty - 9, x1, ty + 17)
+        s.track = (x0, y - 14, x1, ty + 18)
+        return ty + 33
 
-    def draw(self, height, mode, track, frame_idx, fps, locked, shot_count=0):
-        img = np.full((height, self.width, 3), 26, np.uint8)
-        pad, y = 16, 32
+    def draw(self, height, mode, track, frame_idx, fps, locked, shot_count=0,
+             position=None, paused=False, ended=False, view_mode="player",
+             fullscreen=False):
+        img = np.full((height, self.width, 3), 22, np.uint8)
+        pad, y = 20, 38
+        self.buttons = []
 
         def line(yy):
             cv2.line(img, (pad, yy), (self.width - pad, yy), (70, 70, 70), 1)
 
-        def text(t, yy, colour=(225, 225, 225), sc=0.46, th=1):
+        def text(t, yy, colour=(232, 232, 232), sc=0.56, th=1):
             cv2.putText(img, t, (pad, yy), cv2.FONT_HERSHEY_SIMPLEX, sc,
                         colour, th, cv2.LINE_AA)
 
-        text("TRACKER", y, (255, 255, 255), 0.62, 2); y += 26
-        line(y); y += 26
-        text(f"MODE  {mode}", y, (80, 255, 80) if locked else (0, 220, 255),
-             0.5); y += 26
+        def button(action, title, x0, yy, x1, button_h=34, font=0.47,
+                   active=False):
+            fill = (88, 72, 20) if active else (48, 48, 48)
+            edge = (40, 210, 255) if active else (92, 92, 92)
+            cv2.rectangle(img, (x0, yy), (x1, yy + button_h), fill, -1)
+            cv2.rectangle(img, (x0, yy), (x1, yy + button_h), edge, 1)
+            (tw, th), _ = cv2.getTextSize(
+                title, cv2.FONT_HERSHEY_SIMPLEX, font, 1
+            )
+            cv2.putText(img, title,
+                        (x0 + max(3, (x1 - x0 - tw) // 2),
+                         yy + (button_h + th) // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, font, (245, 245, 245), 1,
+                        cv2.LINE_AA)
+            self.buttons.append((action, (x0, yy, x1, yy + button_h)))
+
+        text("ARROW TRACKER", y, (255, 255, 255), 0.78, 2); y += 23
+        state = "ENDED" if ended else "PAUSED" if paused else "PLAYING"
+        text(state, y, (80, 210, 255) if paused else (80, 255, 150), 0.62, 2)
+        screen_text = "FULL SCREEN" if fullscreen else "WINDOWED"
+        (screen_w, _), _ = cv2.getTextSize(
+            screen_text, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1
+        )
+        cv2.putText(img, screen_text, (self.width - pad - screen_w, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (150, 150, 150), 1,
+                    cv2.LINE_AA)
+        y += 22
+        line(y); y += 25
+        text(f"MODE  {mode}", y, (80, 255, 80) if locked else (40, 230, 255),
+             0.58, 2); y += 25
+
+        if position is not None:
+            now, duration = position
+            text(f"{clock(now)}  /  {clock(duration)}", y,
+                 (245, 245, 245), 0.64, 2); y += 14
+            x0, x1 = pad, self.width - pad
+            cv2.rectangle(img, (x0, y), (x1, y + 8), (70, 70, 70), -1)
+            progress = min(1.0, max(0.0, now / max(duration, 1e-9)))
+            cv2.rectangle(img, (x0, y),
+                          (x0 + int((x1 - x0) * progress), y + 8),
+                          (40, 210, 255), -1)
+            y += 22
+
+        gap = 6
+        bw = (self.width - 2 * pad - 2 * gap) // 3
+        for i, (action, title) in enumerate((
+                ("back", "-5 SEC"), ("toggle_pause", "PLAY / PAUSE"),
+                ("forward", "+5 SEC"))):
+            x0 = pad + i * (bw + gap)
+            button(action, title, x0, y, x0 + bw)
+        y += 41
+        for i, (action, title) in enumerate((
+                ("restart", "RESTART"), ("next_view", "NEXT VIEW"),
+                ("fullscreen", "FULLSCREEN"))):
+            x0 = pad + i * (bw + gap)
+            button(action, title, x0, y, x0 + bw)
+        y += 41
+
+        view_buttons = (
+            ("view_player", "1 ORIG", "player"),
+            ("view_previous", "2 PREV", "previous"),
+            ("view_residual", "3 DIFF", "residual"),
+            ("view_gray", "4 GRAY", "gray"),
+            ("view_grid", "ALL 4", "grid"),
+        )
+        view_gap = 5
+        view_w = (self.width - 2 * pad - view_gap * 4) // 5
+        for i, (action, title, target) in enumerate(view_buttons):
+            x0 = pad + i * (view_w + view_gap)
+            active = (view_mode == target or
+                      (view_mode == "original" and target == "player"))
+            button(action, title, x0, y, x0 + view_w, 30, 0.36, active)
+        y += 40
+
         if track is not None:
             vx, vy = track.velocity
-            text(f"v  {np.hypot(vx, vy):.1f} px/frame", y, (0, 220, 255)); y += 19
-            text(f"   ({vx:+.1f}, {vy:+.1f})", y, (150, 150, 150), 0.4); y += 24
+            text(f"speed  {np.hypot(vx, vy):.1f} px/frame", y,
+                 (40, 230, 255)); y += 21
         else:
-            text("v  --", y, (120, 120, 120)); y += 43
-        text(f"frame {frame_idx}", y, (170, 170, 170), 0.42); y += 17
-        text(f"shots {shot_count}", y, (170, 170, 170), 0.42); y += 17
-        text(f"{fps:.1f} fps processing", y, (170, 170, 170), 0.42); y += 24
-        line(y); y += 28
+            text("speed  --", y, (135, 135, 135)); y += 21
+        text(f"frame {frame_idx}    shots {shot_count}    {fps:.1f} fps", y,
+             (185, 185, 185), 0.5); y += 21
+        view_name = {
+            "player": "ORIGINAL + OVERLAY", "original": "ORIGINAL + OVERLAY",
+            "previous": "STABILISED PREVIOUS", "residual": "RESIDUAL",
+            "gray": "GRAYSCALE", "grid": "ALL 4 DIAGNOSTIC VIEWS",
+        }.get(view_mode, view_mode.upper())
+        text(view_name, y, (145, 145, 145), 0.48); y += 21
+        line(y); y += 25
 
         for s in self.sliders:
             y = self._row(img, s, y, pad)
 
-        y += 6
-        line(y); y += 24
-        for key, what in (("space", "pause"), (".", "step frame"),
-                          ("r", "restart"), ("c", "lock on"),
-                          ("d", "cancel lock"), ("a", "manual ROI"),
-                          ("s", "save frame"), ("q", "quit")):
-            if y > height - 12:
-                break
-            cv2.putText(img, key, (pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44,
-                        (0, 220, 255), 1, cv2.LINE_AA)
-            cv2.putText(img, what, (pad + 62, y), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.44, (185, 185, 185), 1, cv2.LINE_AA)
-            y += 21
+        y += 3
+        line(y); y += 22
+        shortcut_columns = (
+            (("space", "pause"), (".", "step"),
+             ("j / l", f"seek {SEEK_SECONDS:.0f}s"), ("f", "full screen"),
+             ("v", "next view"), ("q", "quit")),
+            (("r", "restart"), ("c", "lock on"), ("d", "cancel"),
+             ("a", "manual ROI"), ("s", "save frame"),
+             ("1-4", "pick view")),
+        )
+        column_w = (self.width - 2 * pad) // 2
+        for column, shortcuts in enumerate(shortcut_columns):
+            x = pad + column * column_w
+            yy = y
+            for key, what in shortcuts:
+                if yy > height - 10:
+                    break
+                cv2.putText(img, key, (x, yy), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.43, (40, 230, 255), 1, cv2.LINE_AA)
+                cv2.putText(img, what, (x + 52, yy),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.43,
+                            (205, 205, 205), 1, cv2.LINE_AA)
+                yy += 19
         return img
 
 
 def compose(original, gray_prev, diff_vis, gray_cur, gain, panel_w,
-            mark=None, rail=None, rail_info=None):
-    """Stack the four views into a 2x2 grid, with the control rail beside it."""
+            mark=None, rail=None, rail_info=None, view_mode="grid",
+            min_player_h=0):
+    """Build either a large player view or the four-panel diagnostic grid."""
     sc = panel_scale(original.shape[1], panel_w)
     views = [
         (original,  "1. original + overlay", (80, 255, 80)),
-        (gray_prev, "2. stabilised background", (255, 255, 255)),
-        (diff_vis,  f"3. background residual, {gain}x", (80, 200, 255)),
+        (gray_prev, "2. stabilised previous frame", (255, 255, 255)),
+        (diff_vis,  f"3. background residual, display {gain}x", (80, 200, 255)),
         (gray_cur,  "4. grayscale, frame N", (255, 255, 255)),
     ]
     scaled = []
@@ -1616,14 +2159,26 @@ def compose(original, gray_prev, diff_vis, gray_cur, gain, panel_w,
         label(pan, text, colour, sc)
         h, w = pan.shape[:2]
         scaled.append(cv2.resize(pan, (panel_w, int(h * panel_w / w))))
-    grid = np.vstack([np.hstack(scaled[:2]), np.hstack(scaled[2:])])
+    if view_mode != "grid":
+        selected = {
+            "player": 0, "original": 0, "previous": 1,
+            "residual": 2, "gray": 3,
+        }.get(view_mode, 0)
+        primary = scaled[selected]
+        height = max(primary.shape[0], int(min_player_h))
+        grid = np.full((height, primary.shape[1], 3), 8, np.uint8)
+        y0 = (height - primary.shape[0]) // 2
+        grid[y0:y0 + primary.shape[0]] = primary
+    else:
+        grid = np.vstack([np.hstack(scaled[:2]), np.hstack(scaled[2:])])
     if rail is None:
         return grid
     rail.origin_x = grid.shape[1]
     return np.hstack([grid, rail.draw(grid.shape[0], **rail_info)])
 
 
-def composite_to_frame_roi(sel, frame_shape, panel_w):
+def composite_to_frame_roi(sel, frame_shape, panel_w, view_mode="grid",
+                           min_player_h=0):
     """
     Convert a selectROI box drawn on the 2x2 composite into frame coordinates.
 
@@ -1638,11 +2193,18 @@ def composite_to_frame_roi(sel, frame_shape, panel_w):
     sx, sy, sw, sh = (int(v) for v in sel)
     if sw <= 0 or sh <= 0:
         return None
-    if sx >= 2 * panel_w:          # dragged in the control rail, not a panel
+    panel_columns = 2 if view_mode == "grid" else 1
+    if sx >= panel_columns * panel_w:  # dragged in the control rail
         return None
 
     sx %= panel_w
-    sy %= panel_h
+    if view_mode == "grid":
+        sy %= panel_h
+    else:
+        y_offset = max(0, (max(panel_h, int(min_player_h)) - panel_h) // 2)
+        if sy < y_offset or sy >= y_offset + panel_h:
+            return None
+        sy -= y_offset
     sw = min(sw, panel_w - sx)
     sh = min(sh, panel_h - sy)
     if sw <= 0 or sh <= 0:
@@ -1687,13 +2249,42 @@ def streak_direction(mask, box):
     return (lx1 + x0, ly1 + y0, lx2 + x0, ly2 + y0)
 
 
-def credible_flight(track, min_speed):
+def flight_frames_required(fps):
+    """Visible-flight length that stands alone as evidence, in frames.
+
+    A shot needs about a sixth of a second of visible flight before the path
+    alone is convincing.  Expressing that in seconds rather than frames is
+    the whole point: at 240fps it is many frames, but a 30fps phone sees an
+    arrow for three or four frames in total, so a fixed frame count either
+    admits noise on fast footage or -- as a flat 7 did -- discards nearly
+    every real shot on slow footage.
+    """
+    return int(min(7, max(3, round(0.16 * float(fps)))))
+
+
+def credible_flight(track, min_speed, required=7, landed=False):
     """Enough measured evidence to emit a shot instead of a false landing."""
-    # Three observations are enough to acquire, but not enough to report a
-    # shot. Broadcast cuts and fast hand motion can make a short linear burst;
-    # a real flight in the supplied footage stays visible substantially longer.
-    if track is None or len(track.history) < 7:
+    # Two independent kinds of evidence can carry a shot: a flight long enough
+    # to be convincing on its own, or a confirmed landing -- a new object that
+    # arrived along the trajectory and then stayed put. At low frame rates the
+    # landing is usually the only one of the two that is available at all.
+    if track is None:
         return False
+    confirmed_landing = bool(landed or track.wobble_confirmed)
+    if len(track.history) < 3:
+        return False
+    # Unconfirmed shots must show a flight of real duration. Duration is
+    # measured on the source clock rather than in detections, because footage
+    # with repeated frames can only ever offer half as many of the latter.
+    span = track.frame_history[-1] - track.frame_history[0] + 1
+    if not confirmed_landing:
+        # A low-contrast acquisition says one of the first three blobs was
+        # faint; it says nothing about the twenty that may follow. Ask such a
+        # track for a longer flight rather than vetoing it outright, which
+        # threw away arrows that went on to trace an unmistakable path.
+        needed = int(required) + (3 if track.weak_acquisition else 0)
+        if span < max(3, needed):
+            return False
     first, last = track.history[0], track.history[-1]
     elapsed = max(1, track.frame_history[-1] - track.frame_history[0])
     net_speed = np.hypot(last[0] - first[0], last[1] - first[1]) / elapsed
@@ -1769,9 +2360,17 @@ def main():
     ap.add_argument("--scale", type=float, default=1.0,
                     help="resize frames before processing; e.g. 0.5 is ~4x faster")
     ap.add_argument("--panel-w", type=int, default=PANEL_W,
-                    help=f"width of each display panel (default {PANEL_W})")
-    ap.add_argument("--max-h", type=int, default=0,
-                    help="shrink display to at most this height")
+                    help=f"width of the primary display panel (default {PANEL_W})")
+    ap.add_argument("--max-h", type=int, default=DEFAULT_WINDOW_H,
+                    help=f"fit display within this height (default {DEFAULT_WINDOW_H})")
+    ap.add_argument(
+        "--view",
+        choices=("player", "original", "previous", "residual", "gray", "grid"),
+        default="player",
+        help="start with one selected display or all four diagnostic views",
+    )
+    ap.add_argument("--fullscreen", action="store_true",
+                    help="open full screen; press f to toggle at any time")
     ap.add_argument("--speed", type=float, default=1.0,
                     help="interactive playback speed; detection still sees every frame")
     ap.add_argument("--outdir", default="captures")
@@ -1810,6 +2409,9 @@ def main():
     src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     if not 1.0 <= src_fps <= 1000.0:
         src_fps = 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if is_file else 0
+    if total_frames < 1:
+        total_frames = 0          # unknown length: seek without a hard stop
 
     base_gray = cv2.cvtColor(probe, cv2.COLOR_BGR2GRAY)
     cx0, cy0, cx1, cy1 = content_bounds(base_gray)
@@ -1820,6 +2422,7 @@ def main():
     params["search_px"] = max(10, int(params["search_px"] * res))
     params["blur"] = max(3, int(round(params["blur"] * res)) | 1)
     min_flight_speed = max(2.0, 15.0 * res * 60.0 / src_fps)
+    required_flight = flight_frames_required(src_fps)
 
     border = max(2, int(BORDER_PX * res))
 
@@ -1839,13 +2442,32 @@ def main():
           f"min_speed={min_flight_speed:.1f}px/frame "
           f"search={params['search_px']}px")
 
-    panel_w = max(120, int(args.panel_w))
+    requested_panel_w = max(120, int(args.panel_w))
     ph, pw = probe.shape[:2]
-    if args.max_h > 0:
-        total_h = 2 * int(ph * panel_w / pw)
-        if total_h > args.max_h:
-            panel_w = max(120, int(panel_w * args.max_h / float(total_h)))
-    grid_h = 2 * int(ph * panel_w / pw)
+
+    def fitted_panel_width(mode):
+        panel_w = requested_panel_w
+        rows = 2 if mode == "grid" else 1
+        if args.max_h > 0:
+            total_h = rows * int(ph * panel_w / pw)
+            if total_h > args.max_h:
+                panel_w = max(
+                    120, int(panel_w * args.max_h / float(total_h))
+                )
+        return panel_w
+
+    view_mode = args.view
+    fullscreen = bool(args.fullscreen)
+    panel_w = fitted_panel_width(view_mode)
+    player_min_h = (
+        min(MIN_PLAYER_H, args.max_h) if
+        view_mode != "grid" and requested_panel_w >= 320 and args.max_h > 0
+        else 0
+    )
+    grid_h = ((2 if view_mode == "grid" else 1) *
+              int(ph * panel_w / pw))
+    if view_mode != "grid":
+        grid_h = max(grid_h, player_min_h)
 
     Path(args.outdir).mkdir(parents=True, exist_ok=True)
     rail = None
@@ -1856,8 +2478,13 @@ def main():
             speed=int(max(5, min(200, round(args.speed * 100)))),
         )
         cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(win, 2 * panel_w + RAIL_W, grid_h)
+        columns = 2 if view_mode == "grid" else 1
+        cv2.resizeWindow(win, columns * panel_w + RAIL_W, grid_h)
         cv2.setMouseCallback(win, rail.on_mouse)
+        if fullscreen:
+            cv2.setWindowProperty(
+                win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN
+            )
 
     writer = None
     if args.output:
@@ -1883,14 +2510,102 @@ def main():
     step = False
     ended = False
     cooldown = 0
+    duplicates = 0
     acquisition_ready_frame = max(5, int(round(0.15 * src_fps)))
     frame_idx = 0
     wait_ms = 1
     composite = None
     best = None
     line = None
+    view = None
     full_mask = np.zeros(probe.shape[:2], np.uint8)
     t0 = time.time()
+
+    def render():
+        """
+        Rebuild the window image from the last decoded frame.
+
+        This runs on every pass of the loop, not only when a frame is
+        decoded.  Redrawing is what makes the rail usable while playback is
+        paused or the clip has ended: without it the window keeps showing a
+        stale composite, so slider knobs never move under the mouse and the
+        controls look dead.
+        """
+        if view is None:
+            return None
+        frame_img, aligned_img, residual_img, gray_img, proc_fps = view
+        mode = ("MANUAL-LOCK" if locked else
+                "MANUAL-ROI" if manual_mode else
+                "IMPACT-SEARCH" if track is not None and track.impact_search else
+                "TRACKING" if track is not None else
+                "AUTO-CONFIRM")
+        sc = panel_scale(frame_img.shape[1], panel_w)
+        position = None
+        if is_file and total_frames:
+            position = (frame_idx / src_fps, total_frames / src_fps)
+        return compose(
+            frame_img, aligned_img, residual_img, gray_img, args.gain, panel_w,
+            mark=lambda im: draw_marks(
+                im, track, best, roi, locked, line, sc, completed, scene,
+            ),
+            rail=rail,
+            rail_info=dict(
+                mode=mode, track=track, frame_idx=frame_idx, fps=proc_fps,
+                locked=locked, shot_count=len(completed), position=position,
+                paused=paused, ended=ended, view_mode=view_mode,
+                fullscreen=fullscreen,
+            ),
+            view_mode=view_mode, min_player_h=player_min_h,
+        )
+
+    def seek(delta_seconds):
+        """
+        Jump the file position by delta_seconds and restart tracking there.
+
+        A jump is a discontinuity exactly like a shot cut: the stabilised
+        background, the live track and the acquisition hypotheses all describe
+        frames that no longer neighbour this one, so they are dropped rather
+        than carried across.  Bumping the scene counter retires the marks
+        already drawn for earlier shots the same way a hard cut does.
+        """
+        nonlocal frame_idx, prev_gray, background, track, locked
+        nonlocal scene, cooldown, ended, step, acquisition_ready_frame
+        target = int(round(frame_idx + delta_seconds * src_fps))
+        if total_frames:
+            target = min(target, total_frames)
+        target = max(1, target)
+        # frame_idx is 1-based; POS_FRAMES is 0-based and points at the frame
+        # the next read() returns.
+        if not cap.set(cv2.CAP_PROP_POS_FRAMES, target - 1):
+            print("seek failed: this source does not support it")
+            return
+        frame_idx = target - 1
+        prev_gray = background = track = None
+        locked = False
+        acquirer.clear()
+        scene += 1
+        cooldown = 0
+        acquisition_ready_frame = frame_idx + max(5, int(round(0.15 * src_fps)))
+        ended = False
+        step = True          # decode one frame, so a paused window updates
+
+    def switch_view(target):
+        """Select one full-size display or the original four-panel grid."""
+        nonlocal view_mode, panel_w, player_min_h, grid_h
+        view_mode = "player" if target == "original" else target
+        panel_w = fitted_panel_width(view_mode)
+        player_min_h = (
+            min(MIN_PLAYER_H, args.max_h) if
+            view_mode != "grid" and requested_panel_w >= 320 and
+            args.max_h > 0 else 0
+        )
+        grid_h = ((2 if view_mode == "grid" else 1) *
+                  int(ph * panel_w / pw))
+        if view_mode != "grid":
+            grid_h = max(grid_h, player_min_h)
+        if not fullscreen:
+            columns = 2 if view_mode == "grid" else 1
+            cv2.resizeWindow(win, columns * panel_w + RAIL_W, grid_h)
 
     while True:
         processed_frame = False
@@ -1898,7 +2613,8 @@ def main():
             step = False
             ok, frame = cap.read()
             if not ok:
-                if track is not None and credible_flight(track, min_flight_speed):
+                if track is not None and credible_flight(
+                        track, min_flight_speed, required_flight):
                     shot = ShotResult(len(completed) + 1, track, frame_idx,
                                       probe.shape, False, scene)
                     completed.append(shot)
@@ -1930,6 +2646,12 @@ def main():
                     residual = np.zeros_like(gray)
                     best, line = None, None
                     full_mask = np.zeros_like(gray)
+                elif is_duplicate_frame(prev_gray, gray):
+                    # Advance the clock, not the tracker: nothing in this
+                    # image is new, so there is nothing to detect, nothing to
+                    # miss, and no reason to age the background towards it.
+                    duplicates += 1
+                    best, line = None, None
                 else:
                     matrix, quality = None, None
                     if not args.no_stabilise:
@@ -2052,6 +2774,7 @@ def main():
                                 pair_threshold,
                             ))
 
+                    raw_candidates = list(candidates)
                     ranked = rank_candidates(candidates, track, params, pred)
                     best = ranked[0] if track is None and ranked else None
                     if track is not None:
@@ -2080,13 +2803,25 @@ def main():
                                  ))
                                 for candidate in ranked[:5]
                             ]
+                            rejected_preview = [
+                                (round(candidate.cx, 1), round(candidate.cy, 1),
+                                 round(candidate.area, 1),
+                                 round(candidate.aspect, 2),
+                                 round(candidate.strength, 1),
+                                 candidate.threshold,
+                                 candidate_continues_flight(
+                                     track, candidate, frame_idx))
+                                for candidate in raw_candidates
+                                if candidate not in ranked
+                            ][:5]
                             chosen = (None if best is None else
                                       (round(best.cx, 1), round(best.cy, 1),
                                        round(best.strength, 1)))
                             print(
                                 f"frame {frame_idx}: pred=({predicted[0]:.1f},"
                                 f"{predicted[1]:.1f}) rms={fit_rms:.1f} "
-                                f"miss={track.misses} candidates={preview} "
+                                f"miss={track.misses} roi={search_roi} "
+                                f"candidates={preview} rejected={rejected_preview} "
                                 f"chosen={chosen}"
                             )
 
@@ -2109,13 +2844,36 @@ def main():
                             )
                             if not disturbed:
                                 track.add_impact_residual(impact_diff)
-                            landing = (track.persistent_impact(
-                                impact_threshold, params, gray.shape
-                            ) if track.misses >= 5 and not disturbed else None)
-                            impact_wait = max(6, int(round(0.25 * src_fps)))
-                            expired = track.misses >= impact_wait
+                            landing = (track.observe_impact_wobble(
+                                pair_diff, impact_diff, impact_threshold, params,
+                                frame_idx, debug=args.verbose,
+                            ) if not disturbed else None)
+                            if (landing is None and track.misses >= 5 and
+                                    not disturbed):
+                                landing = track.stable_landing(
+                                    track.persistent_impact(
+                                        impact_threshold, params, gray.shape
+                                    ),
+                                    frame_idx, params,
+                                )
+                            # A freshly embedded arrow keeps swinging for up to
+                            # a second before it is still enough to read as a
+                            # persistent object. Closing the search a quarter
+                            # of a second after the last flight frame gave up
+                            # while the shaft was still moving, so the landing
+                            # was reported as an extrapolation -- or, when the
+                            # flight was short, not reported at all.
+                            impact_wait = max(8, int(round(1.2 * src_fps)))
+                            # Measured against the source clock, not against
+                            # the number of frames that happened to carry new
+                            # content, so repeated frames cannot stretch the
+                            # search to twice its intended duration.
+                            expired = frame_idx - track.last_frame >= impact_wait
                             if landing is not None or expired:
-                                if credible_flight(track, min_flight_speed):
+                                if credible_flight(
+                                        track, min_flight_speed,
+                                        required_flight,
+                                        landed=landing is not None):
                                     shot = ShotResult(
                                         len(completed) + 1, track, frame_idx,
                                         gray.shape, landing is not None, scene,
@@ -2152,10 +2910,11 @@ def main():
                                         4 if args.scale < 0.75 else 1
                                     ),
                                 )
+                                track.remember_impact_background(aligned, params)
                                 print(f"track confirmed at frame {frame_idx} "
                                       f"from {len(observations)} observations "
                                       f"v={np.hypot(*track.velocity):.1f} "
-                                      f"path={[(round(o.cx), round(o.cy), round(o.aspect, 1)) for o in observations]}")
+                                      f"path={[(round(o.cx), round(o.cy), round(o.aspect, 1), round(o.motion_strength, 1), round(o.motion_fraction, 2)) for o in observations]}")
 
                     full_mask = np.zeros(gray.shape, np.uint8)
                     if search_roi is not None and mask.size > 1:
@@ -2189,27 +2948,11 @@ def main():
 
                     prev_gray = gray
 
-                display_mode = ("MANUAL-LOCK" if locked else
-                                "MANUAL-ROI" if manual_mode else
-                                "TRACKING" if track is not None else
-                                "AUTO-CONFIRM")
-                sc = panel_scale(frame.shape[1], panel_w)
                 if not args.headless:
-                    composite = compose(
-                        frame, aligned, cv2.convertScaleAbs(residual,
-                                                           alpha=args.gain),
-                        gray, args.gain, panel_w,
-                        mark=lambda im: draw_marks(
-                            im, track, best, roi, locked, line, sc,
-                            completed, scene,
-                        ),
-                        rail=rail,
-                        rail_info=dict(
-                            mode=display_mode, track=track,
-                            frame_idx=frame_idx,
-                            fps=frame_idx / max(time.time() - t0, 1e-6),
-                            locked=locked, shot_count=len(completed),
-                        ),
+                    view = (
+                        frame, aligned,
+                        cv2.convertScaleAbs(residual, alpha=args.gain), gray,
+                        frame_idx / max(time.time() - t0, 1e-6),
                     )
                     target_dt = 100.0 / (
                         src_fps * max(rail.value("speed"), 1)
@@ -2233,17 +2976,63 @@ def main():
             if processed_frame:
                 continue
             break
+        composite = render()
         if composite is None:
             continue
 
         cv2.imshow(win, composite)
-        key = cv2.waitKey(wait_ms if not paused else 30) & 0xFF
+        # waitKeyEx, not waitKey: the arrow keys carry codes above 0xFF that
+        # the mask used for letters would fold onto unrelated ASCII.
+        raw = cv2.waitKeyEx(wait_ms if not paused else 30)
+        action = rail.consume_action()
+        action_keys = {
+            "back": ord("j"), "toggle_pause": ord(" "),
+            "forward": ord("l"), "restart": ord("r"),
+            "fullscreen": ord("f"), "next_view": ord("v"),
+            "view_player": ord("1"),
+            "view_previous": ord("2"), "view_residual": ord("3"),
+            "view_gray": ord("4"), "view_grid": ord("5"),
+        }
+        if action in action_keys:
+            raw = action_keys[action]
+        if is_file and raw in SEEK_BACK_KEYS:
+            seek(-SEEK_SECONDS)
+            continue
+        if is_file and raw in SEEK_FORWARD_KEYS:
+            seek(SEEK_SECONDS)
+            continue
+        key = raw & 0xFF if 0 <= raw < 256 else 0
         if key == ord("q"):
             break
         if key == ord(" "):
             paused = not paused
+        elif key == ord("f"):
+            fullscreen = not fullscreen
+            cv2.setWindowProperty(
+                win, cv2.WND_PROP_FULLSCREEN,
+                cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL,
+            )
+            if not fullscreen:
+                columns = 2 if view_mode == "grid" else 1
+                cv2.resizeWindow(
+                    win, columns * panel_w + RAIL_W, grid_h
+                )
+        elif key == ord("v"):
+            view_order = ("player", "previous", "residual", "gray", "grid")
+            current = "player" if view_mode == "original" else view_mode
+            switch_view(view_order[(view_order.index(current) + 1) %
+                                   len(view_order)])
+        elif key in map(ord, "12345"):
+            switch_view({
+                ord("1"): "player", ord("2"): "previous",
+                ord("3"): "residual", ord("4"): "gray", ord("5"): "grid",
+            }[key])
         elif key == ord("."):
             step = True
+        elif key == ord("j") and is_file:
+            seek(-SEEK_SECONDS)
+        elif key == ord("l") and is_file:
+            seek(SEEK_SECONDS)
         elif key == ord("r") and is_file:
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             prev_gray = background = track = None
@@ -2251,7 +3040,7 @@ def main():
             acquirer.clear()
             locked = False
             ended = paused = False
-            cooldown = frame_idx = scene = 0
+            cooldown = frame_idx = scene = duplicates = 0
             roi = initial_roi
             manual_mode = roi is not None
             valid_bounds = valid_bounds_for(base_gray)
@@ -2263,7 +3052,10 @@ def main():
             manual_mode = not manual_mode
             if manual_mode:
                 selection = cv2.selectROI(win, composite, showCrosshair=True)
-                roi = composite_to_frame_roi(selection, frame.shape, panel_w)
+                roi = composite_to_frame_roi(
+                    selection, frame.shape, panel_w, view_mode,
+                    player_min_h,
+                )
                 manual_mode = roi is not None
             else:
                 roi = None
@@ -2277,6 +3069,8 @@ def main():
                 ),
             )
             track.confirmed = True
+            track.weak_acquisition = False
+            track.remember_impact_background(aligned, params)
             acquirer.clear()
             locked = True
         elif key == ord("d"):
@@ -2288,7 +3082,8 @@ def main():
             cv2.imwrite(str(path), composite)
             print(f"saved {path}")
 
-    if track is not None and credible_flight(track, min_flight_speed):
+    if track is not None and credible_flight(track, min_flight_speed,
+                                             required_flight):
         shot = ShotResult(len(completed) + 1, track, frame_idx, probe.shape,
                           False, scene)
         completed.append(shot)
@@ -2299,6 +3094,12 @@ def main():
         "source_size": source_size,
         "working_size": [int(probe.shape[1]), int(probe.shape[0])],
         "scale": args.scale,
+        "frames_read": int(frame_idx),
+        "duplicate_frames": int(duplicates),
+        # Marks are drawn in the coordinate system of the scene that produced
+        # them, so a cut retires them from the overlay while the report keeps
+        # them. A surprising count here explains missing on-screen marks.
+        "scenes": int(scene) + 1,
         "shots": [shot.as_dict(probe.shape, src_fps, args.scale)
                   for shot in completed],
     }

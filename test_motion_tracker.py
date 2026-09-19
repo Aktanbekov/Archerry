@@ -240,6 +240,52 @@ class TrajectoryAcquirerTests(unittest.TestCase):
         self.assertIsNotNone(observations)
         self.assertEqual([1, 2, 3], [item.frame for item in observations])
 
+    def test_a_row_of_static_blobs_is_not_a_flight(self):
+        """Three stationary blobs must not be chained into one fast object.
+
+        This is the wind-shaken guy rope in the sample footage: thresholding
+        breaks one static vertical line into pieces, and picking a different
+        piece on each frame draws a perfectly linear, perfectly fast path.
+        """
+        acquirer = tracker.TrajectoryAcquirer(max_hypotheses=12)
+        shape = (2000, 1200)
+        # All three pieces are present, in place, on every frame.
+        row = [
+            (655.0, 1841.0, 30.0),
+            (655.0, 1750.0, 33.0),
+            (655.0, 1680.0, 26.0),
+        ]
+        result = None
+        for frame in (1, 2, 3, 4):
+            result = acquirer.update(
+                [make_candidate(x, y, angle=90, strength=s) for x, y, s in row],
+                frame, 20.0, shape,
+            )
+        self.assertIsNone(result)
+
+    def test_a_fading_ghost_does_not_block_a_real_flight(self):
+        """The arrow's old position keeps a weak residual; that is not the arrow.
+
+        Rejecting a step because *anything* remains behind would throw away
+        every real flight, so only a signal comparable to the one previously
+        measured there counts as "still occupied".
+        """
+        acquirer = tracker.TrajectoryAcquirer(max_hypotheses=12)
+        shape = (2000, 1200)
+        acquirer.update([make_candidate(190, 1241, angle=48, strength=53)],
+                        1, 20.0, shape)
+        acquirer.update(
+            [make_candidate(282, 1389, angle=56, strength=33),
+             make_candidate(186, 1236, angle=46, strength=19)],
+            2, 20.0, shape,
+        )
+        observations = acquirer.update(
+            [make_candidate(336, 1490, angle=62, strength=33)],
+            3, 20.0, shape,
+        )
+        self.assertIsNotNone(observations)
+        self.assertEqual([1, 2, 3], [item.frame for item in observations])
+
     def test_rejects_a_sharp_turn_and_slow_motion(self):
         shape = (200, 300)
         turning = tracker.TrajectoryAcquirer(max_hypotheses=12)
@@ -305,6 +351,33 @@ class ShotResultTests(unittest.TestCase):
         self.assertEqual(
             original_report["landing_source_px"],
             transformed_report["landing_source_px"],
+        )
+
+
+class DuplicateFrameTests(unittest.TestCase):
+    """Repeated frames carry no evidence and must not count as misses."""
+
+    def setUp(self):
+        rng = np.random.default_rng(7)
+        self.frame = rng.integers(0, 255, (400, 300), dtype=np.uint8)
+
+    def test_identical_frame_is_a_duplicate(self):
+        self.assertTrue(tracker.is_duplicate_frame(self.frame, self.frame))
+
+    def test_codec_noise_still_reads_as_a_duplicate(self):
+        noisy = self.frame.copy()
+        noisy[10, 10] = min(255, int(noisy[10, 10]) + 40)
+        self.assertTrue(tracker.is_duplicate_frame(self.frame, noisy))
+
+    def test_a_small_distant_arrow_is_not_a_duplicate(self):
+        moved = self.frame.copy()
+        cv2.line(moved, (60, 120), (96, 150), 255, 2)
+        self.assertFalse(tracker.is_duplicate_frame(self.frame, moved))
+
+    def test_mismatched_or_missing_frames_are_not_duplicates(self):
+        self.assertFalse(tracker.is_duplicate_frame(None, self.frame))
+        self.assertFalse(
+            tracker.is_duplicate_frame(self.frame, self.frame[:100])
         )
 
 

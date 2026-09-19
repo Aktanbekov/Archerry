@@ -91,6 +91,122 @@ class ImpactDetectionTests(unittest.TestCase):
         self.assertIsNone(self.detect(track, [difference] * 5, threshold))
 
 
+class WobbleImpactTests(unittest.TestCase):
+    def setUp(self):
+        self.params = dict(tracker.DEFAULTS, search_px=100,
+                           min_area=20, max_area=500)
+        self.shape = (180, 260)
+
+    def flight(self):
+        track = tracker.Track(90.0, 80.0, velocity=(10.0, 0.0), frame_idx=10)
+        track.history = [(70.0, 80.0), (80.0, 80.0), (90.0, 80.0)]
+        track.tip_history = [(80.0, 80.0), (90.0, 80.0), (100.0, 80.0)]
+        track.frame_history = [8, 9, 10]
+        track.last_measurement = track.history[-1]
+        track.peak_speed = 10.0
+        track.begin_impact_search(11)
+        return track
+
+    def line(self, free, pivot):
+        image = np.zeros(self.shape, np.uint8)
+        cv2.line(image, free, pivot, 90, 3)
+        return image
+
+    def test_swinging_shaft_with_fixed_pivot_confirms_landing(self):
+        track = self.flight()
+        pivot = (120, 80)
+        landing = None
+        for frame, free in zip((12, 14, 16, 18),
+                               ((15, 45), (10, 62), (8, 96), (20, 116))):
+            difference = self.line(free, pivot)
+            landing = track.observe_impact_wobble(
+                difference, difference, 30, self.params, frame
+            )
+        self.assertTrue(track.wobble_confirmed)
+        self.assertIsNotNone(landing)
+        np.testing.assert_allclose(landing, pivot, atol=4)
+
+    def test_resampled_short_shaft_with_fixed_pivot_confirms_landing(self):
+        """A visible shaft need not be almost as long as the search radius."""
+        track = self.flight()
+        pivot = (120, 80)
+        landing = None
+        for frame, free in zip((12, 14, 16, 18),
+                               ((44, 55), (40, 70), (40, 90), (45, 107))):
+            difference = self.line(free, pivot)
+            landing = track.observe_impact_wobble(
+                difference, difference, 30, self.params, frame
+            )
+        self.assertTrue(track.wobble_confirmed)
+        self.assertIsNotNone(landing)
+        np.testing.assert_allclose(landing, pivot, atol=6)
+
+    def test_static_edge_is_not_wobble(self):
+        track = self.flight()
+        difference = self.line((40, 60), (120, 80))
+        for frame in (12, 14, 16, 18):
+            landing = track.observe_impact_wobble(
+                difference, difference, 30, self.params, frame
+            )
+        self.assertIsNone(landing)
+        self.assertFalse(track.wobble_confirmed)
+
+    def test_translating_line_without_fixed_endpoint_is_not_wobble(self):
+        track = self.flight()
+        landing = None
+        for frame, offset in zip((12, 14, 16, 18), (0, 8, 16, 24)):
+            difference = self.line((38 + offset, 60), (112 + offset, 80))
+            landing = track.observe_impact_wobble(
+                difference, difference, 30, self.params, frame
+            )
+        self.assertIsNone(landing)
+        self.assertFalse(track.wobble_confirmed)
+
+    def test_wobble_supplies_evidence_for_short_visible_flight(self):
+        track = self.flight()
+        self.assertFalse(tracker.credible_flight(track, 5.0))
+        track.wobble_confirmed = True
+        self.assertTrue(tracker.credible_flight(track, 5.0))
+
+    def test_confirmed_landing_supplies_evidence_for_short_flight(self):
+        """A landing seen on the ground is worth as much as a long flight."""
+        track = self.flight()
+        self.assertFalse(tracker.credible_flight(track, 5.0))
+        self.assertTrue(tracker.credible_flight(track, 5.0, landed=True))
+
+
+class FlightEvidenceTests(unittest.TestCase):
+    def test_required_flight_is_a_duration_not_a_frame_count(self):
+        """The same arrow must clear the bar at 30fps and at 240fps."""
+        self.assertEqual(4, tracker.flight_frames_required(24))
+        self.assertEqual(5, tracker.flight_frames_required(30))
+        self.assertEqual(7, tracker.flight_frames_required(60))
+        self.assertEqual(7, tracker.flight_frames_required(240))
+
+    def test_a_long_flight_outweighs_a_faint_acquisition(self):
+        """One dim blob among the first three does not condemn the flight."""
+        track = tracker.Track(10.0, 10.0, velocity=(30.0, 0.0), frame_idx=1)
+        track.history = [(30.0 * i, 10.0) for i in range(6)]
+        track.frame_history = [1, 2, 3, 5, 7, 9]
+        track.peak_speed = 30.0
+        track.weak_acquisition = True
+        # Nine frames of flight clears the raised bar; five would not.
+        self.assertTrue(tracker.credible_flight(track, 5.0, required=5))
+        track.frame_history = [1, 2, 3, 4, 5, 6]
+        self.assertFalse(tracker.credible_flight(track, 5.0, required=5))
+
+    def test_short_unconfirmed_flight_is_not_a_shot(self):
+        """Without a landing, three linear blobs remain merely three blobs."""
+        track = tracker.Track(10.0, 10.0, velocity=(30.0, 0.0), frame_idx=1)
+        track.history = [(10.0, 10.0), (40.0, 10.0), (70.0, 10.0)]
+        track.frame_history = [1, 2, 3]
+        track.peak_speed = 30.0
+        self.assertFalse(tracker.credible_flight(track, 5.0, required=5))
+        self.assertTrue(
+            tracker.credible_flight(track, 5.0, required=5, landed=True)
+        )
+
+
 class ImpactReferenceLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.params = dict(tracker.DEFAULTS, search_px=20)
@@ -116,6 +232,12 @@ class ImpactReferenceLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(9, int(residual[60, 60]))
         self.assertEqual(0, int(residual[0, 0]))
+
+    def test_reference_keeps_room_for_a_shaft_rotating_around_impact(self):
+        track = tracker.Track(60, 60, velocity=(5, 0), frame_idx=10)
+        track.remember_impact_background(self.gray, self.params)
+        self.assertEqual((20, 20, 101, 101),
+                         track.impact_references[0].bounds)
 
     def test_reference_stays_fixed_during_missing_frames(self):
         track = tracker.Track(60, 60, velocity=(5, 0), frame_idx=10)
@@ -147,3 +269,43 @@ class ImpactReferenceLifecycleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StableLandingTests(unittest.TestCase):
+    """A landing must be found repeatedly before it counts as confirmed."""
+
+    def setUp(self):
+        self.params = dict(tracker.DEFAULTS, search_px=100)
+        self.track = tracker.Track(10.0, 10.0, velocity=(5.0, 0.0), frame_idx=1)
+
+    def test_single_proposal_is_not_a_landing(self):
+        self.assertIsNone(
+            self.track.stable_landing((80.0, 60.0), 10, self.params)
+        )
+        self.assertIsNone(
+            self.track.stable_landing((80.0, 60.0), 11, self.params)
+        )
+
+    def test_repeated_agreeing_proposals_confirm(self):
+        for frame, point in ((10, (80.0, 60.0)), (11, (81.0, 61.0))):
+            self.assertIsNone(
+                self.track.stable_landing(point, frame, self.params)
+            )
+        landing = self.track.stable_landing((80.5, 59.0), 12, self.params)
+        self.assertIsNotNone(landing)
+        self.assertAlmostEqual(80.5, landing[0], delta=2.0)
+        self.assertAlmostEqual(60.0, landing[1], delta=2.0)
+
+    def test_wandering_proposals_never_confirm(self):
+        landing = None
+        for frame, point in ((10, (80.0, 60.0)), (11, (140.0, 90.0)),
+                             (12, (60.0, 200.0)), (13, (300.0, 30.0))):
+            landing = self.track.stable_landing(point, frame, self.params)
+        self.assertIsNone(landing)
+
+    def test_a_gap_discards_stale_proposals(self):
+        self.track.stable_landing((80.0, 60.0), 10, self.params)
+        self.track.stable_landing((80.0, 60.0), 11, self.params)
+        self.assertIsNone(
+            self.track.stable_landing((80.0, 60.0), 30, self.params)
+        )
