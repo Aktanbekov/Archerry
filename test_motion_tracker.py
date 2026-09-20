@@ -240,6 +240,83 @@ class TrajectoryAcquirerTests(unittest.TestCase):
         self.assertIsNotNone(observations)
         self.assertEqual([1, 2, 3], [item.frame for item in observations])
 
+    def test_clutter_raises_the_confirmation_bar(self):
+        """A three-blob chain is not enough evidence in a noisy frame.
+
+        Wind shaking a hillside puts hundreds of blobs on screen, and some
+        trio of them lines up by luck alone. Asking for two more points is
+        what separates that coincidence from an arrow, which stays visible.
+        """
+        shape = (200, 300)
+        frames = [(20, 30), (30, 32), (40, 34), (50, 36), (60, 38)]
+
+        strict = tracker.TrajectoryAcquirer(max_hypotheses=12)
+        for index, (cx, cy) in enumerate(frames[:3], start=1):
+            self.assertIsNone(
+                strict.update([make_candidate(cx, cy, angle=10)], index, 5.0,
+                              shape, min_observations=5),
+                f"confirmed on only {index} observations under clutter",
+            )
+
+        relaxed = tracker.TrajectoryAcquirer(max_hypotheses=12)
+        for index, (cx, cy) in enumerate(frames[:2], start=1):
+            relaxed.update([make_candidate(cx, cy, angle=10)], index, 5.0, shape)
+        self.assertIsNotNone(
+            relaxed.update([make_candidate(40, 34, angle=10)], 3, 5.0, shape),
+            "the same three observations must still confirm in a quiet frame",
+        )
+
+    def test_a_real_flight_still_confirms_under_clutter(self):
+        """The higher bar must cost length, not the arrow itself."""
+        acquirer = tracker.TrajectoryAcquirer(max_hypotheses=12)
+        shape = (200, 300)
+        observations = None
+        for index, (cx, cy) in enumerate(
+                [(20, 30), (30, 32), (40, 34), (50, 36), (60, 38)], start=1):
+            observations = acquirer.update(
+                [make_candidate(cx, cy, angle=10)], index, 5.0, shape,
+                min_observations=5,
+            )
+        self.assertIsNotNone(observations)
+        self.assertEqual([1, 2, 3, 4, 5], [item.frame for item in observations])
+
+    def test_a_slow_long_range_flight_is_not_acquired(self):
+        """A known limitation, recorded so a change to the floor is noticed.
+
+        These are measured positions from session05 at 2:19, a shot at a
+        distant backstop flying nearly away from the camera: it crawls at
+        13-17 px/frame against a floor of 15, so no three consecutive
+        observations clear it and the shot is never acquired, though the
+        arrow is plainly visible and lands in frame.
+
+        Lowering the floor does find it and costs seven real shots on
+        session1 -- see the note beside ACQUIRE_SIGNAL_RATIO. If this test
+        starts failing, the floor moved: re-measure both sessions before
+        keeping the change.
+        """
+        shape = (1920, 1080)
+        path = [(704, 1452), (711, 1477), (716, 1505), (720, 1539)]
+        acquirer = tracker.TrajectoryAcquirer(max_hypotheses=24)
+        confirmed = None
+        for index, (cx, cy) in enumerate(path):
+            confirmed = acquirer.update(
+                [make_candidate(cx, cy, angle=80.0, strength=38.0,
+                                threshold=23)],
+                4212 + 2 * index, 15.0, shape,
+            ) or confirmed
+        self.assertIsNone(confirmed)
+        # The same flight, one third slower a floor, is unambiguous.
+        relaxed = tracker.TrajectoryAcquirer(max_hypotheses=24)
+        confirmed = None
+        for index, (cx, cy) in enumerate(path):
+            confirmed = relaxed.update(
+                [make_candidate(cx, cy, angle=80.0, strength=38.0,
+                                threshold=23)],
+                4212 + 2 * index, 9.75, shape,
+            ) or confirmed
+        self.assertIsNotNone(
+            confirmed, "the speed floor is what rejects this flight")
+
     def test_a_row_of_static_blobs_is_not_a_flight(self):
         """Three stationary blobs must not be chained into one fast object.
 
