@@ -34,6 +34,7 @@ Usage:
 
 import argparse
 import json
+import os
 import time
 from collections import deque
 from pathlib import Path
@@ -127,6 +128,10 @@ TRACKBARS = [
     ("search_px", 400),
 ]
 
+# Shorter source side below which the report warns that the footage is too
+# small for dependable arrow detection (see the warning in _track).
+LOW_RESOLUTION_SIDE = 720
+
 PANEL_W = 960   # large primary view; diagnostics are fitted to the same height
 RAIL_W = 400    # wide enough for readable controls on a laptop display
 DEFAULT_WINDOW_H = 900
@@ -153,10 +158,41 @@ class Stabiliser:
     for handheld footage.
     """
 
+    # Corner selection only needs to find well-textured places to measure the
+    # flow at; the flow itself is still measured on the full-resolution
+    # frames. Choosing corners on a ~960x540 copy instead of the full frame
+    # was over a third of the per-frame cost at 1080p, and four times that on
+    # the 4K clips a phone records by default.
+    FEATURE_PIXELS = 960 * 540
+
     def __init__(self, max_corners=200):
         self.max_corners = max_corners
         self.last_matrix = None
         self.last_quality = None
+
+    def _features(self, gray):
+        h, w = gray.shape[:2]
+        factor = min(1.0, float(np.sqrt(self.FEATURE_PIXELS / max(1, h * w))))
+        if factor > 0.75:
+            return cv2.goodFeaturesToTrack(
+                gray, maxCorners=self.max_corners,
+                qualityLevel=0.01, minDistance=20, blockSize=7,
+            )
+        small = cv2.resize(gray, (max(1, int(round(w * factor))),
+                                  max(1, int(round(h * factor)))),
+                           interpolation=cv2.INTER_AREA)
+        points = cv2.goodFeaturesToTrack(
+            small, maxCorners=self.max_corners, qualityLevel=0.01,
+            minDistance=max(5.0, 20.0 * factor), blockSize=7,
+        )
+        if points is None:
+            return None
+        # Pixel centres: small pixel i covers full-resolution pixels
+        # [i / factor, (i + 1) / factor).
+        points = (points + 0.5) / factor - 0.5
+        points[..., 0] = np.clip(points[..., 0], 0, w - 1)
+        points[..., 1] = np.clip(points[..., 1], 0, h - 1)
+        return points.astype(np.float32)
 
     def estimate(self, prev_gray, cur_gray):
         """
@@ -168,10 +204,7 @@ class Stabiliser:
         trustworthy warp from a scene cut instead of silently diffing two
         unrelated frames.
         """
-        pts_prev = cv2.goodFeaturesToTrack(
-            prev_gray, maxCorners=self.max_corners,
-            qualityLevel=0.01, minDistance=20, blockSize=7,
-        )
+        pts_prev = self._features(prev_gray)
         if pts_prev is None or len(pts_prev) < 12:
             self.last_matrix, self.last_quality = None, None
             return None, None
@@ -1217,10 +1250,26 @@ class Track:
     @staticmethod
     def _line_support(image, p1, p2, threshold, thickness=3):
         """Return thresholded support and robust strength along a segment."""
-        sample = np.zeros(image.shape[:2], np.uint8)
-        cv2.line(sample, tuple(np.int32(p1)), tuple(np.int32(p2)), 255,
-                 max(1, int(thickness)))
-        values = image[sample != 0]
+        # Rasterise into a crop around the segment rather than a full-frame
+        # canvas: this runs for every Hough line on every impact-search frame,
+        # and allocating and scanning a whole 1080p/4K mask each time was a
+        # large share of total runtime. Integer translation does not change
+        # how the line is rasterised, so the sampled pixels are identical.
+        thickness = max(1, int(thickness))
+        a, b = np.int32(p1), np.int32(p2)
+        margin = thickness + 2
+        h, w = image.shape[:2]
+        x0 = max(0, int(min(a[0], b[0])) - margin)
+        y0 = max(0, int(min(a[1], b[1])) - margin)
+        x1 = min(w, int(max(a[0], b[0])) + margin + 1)
+        y1 = min(h, int(max(a[1], b[1])) + margin + 1)
+        if x1 <= x0 or y1 <= y0:
+            return 0.0, 0.0
+        sample = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        offset = np.int32([x0, y0])
+        cv2.line(sample, tuple(map(int, a - offset)),
+                 tuple(map(int, b - offset)), 255, thickness)
+        values = image[y0:y1, x0:x1][sample != 0]
         if not values.size:
             return 0.0, 0.0
         return (float(np.mean(values >= threshold)),
@@ -1340,9 +1389,14 @@ class Track:
             if (self.impact_wobble_observations and
                     int(frame_idx) - self.impact_wobble_observations[-1][0] > 3):
                 self.impact_wobble_observations.clear()
+            # The Hough endpoint is what the stability gates below were tuned
+            # on; the refined end of the shaft is kept alongside it and only
+            # used for the reported landing.
+            end = self._shaft_end(impact_diff, pivot, free, line_threshold)
             self.impact_wobble_observations.append(
                 (int(frame_idx), tuple(map(float, pivot)),
-                 tuple(map(float, free)), angle, length)
+                 tuple(map(float, free)), angle, length,
+                 tuple(map(float, pivot if end is None else end)))
             )
         elif (self.impact_wobble_observations and
               int(frame_idx) - self.impact_wobble_observations[-1][0] > 3):
@@ -1380,8 +1434,58 @@ class Track:
         self.wobble_confirmed = True
         # Later swings expose the embedded endpoint more clearly than the first
         # blurred impact frame, so report the robust center of the latest three.
-        pivot = np.median(pivots[-3:], axis=0)
+        ends = np.float32([item[5] for item in observations[-3:]])
+        pivot = np.median(ends, axis=0)
         return tuple(map(float, pivot))
+
+    @staticmethod
+    def _shaft_end(image, pivot, free, floor):
+        """Where the bright shaft actually ends beyond ``free`` -> ``pivot``.
+
+        Hough segments are built from a thresholded, closed mask, so near a
+        target face they run on along faint ring edges that happen to line up
+        with the shaft -- or stop short where the shaft fades. Walk the
+        segment's axis on the difference image itself and return the last
+        point, continuous with the shaft, that is at least half as strong as
+        the shaft body.
+        """
+        pivot = np.float32(pivot)
+        free = np.float32(free)
+        axis = pivot - free
+        length = float(np.linalg.norm(axis))
+        if length < 4.0:
+            return None
+        unit = axis / length
+        normal = np.float32([-unit[1], unit[0]])
+        steps = np.arange(0.0, length + max(6.0, 0.35 * length), 1.0,
+                          dtype=np.float32)
+        h, w = image.shape[:2]
+        profile = np.zeros(len(steps), np.float32)
+        for offset in (-1.0, 0.0, 1.0):
+            points = free + steps[:, None] * unit + offset * normal
+            xs = np.clip(np.rint(points[:, 0]).astype(int), 0, w - 1)
+            ys = np.clip(np.rint(points[:, 1]).astype(int), 0, h - 1)
+            profile = np.maximum(profile, image[ys, xs].astype(np.float32))
+        body = profile[steps <= length]
+        if not body.size:
+            return None
+        level = max(float(floor), 0.5 * float(np.percentile(body, 85)))
+        strong = profile >= level
+        if not strong[steps <= length].any():
+            return None
+        # Continue from the strongest part of the shaft towards the pivot and
+        # stop at the first real gap, so a separate ring edge further along
+        # the same line cannot extend the shaft.
+        index = int(np.argmax(np.where(steps <= length, profile, -1.0)))
+        last, gap = index, 0
+        for i in range(index + 1, len(steps)):
+            if strong[i]:
+                last, gap = i, 0
+            else:
+                gap += 1
+                if gap > 2:
+                    break
+        return free + steps[last] * unit
 
     def stable_landing(self, point, frame_idx, params):
         """Hold a proposed landing until the same point is found again.
@@ -1414,9 +1518,6 @@ class Track:
         """Find a stable new shaft/change in a forward trajectory corridor."""
         if len(self.impact_residuals) < 5 or not self.tip_history:
             return None
-        persistent = np.median(
-            np.stack(tuple(self.impact_residuals), axis=0), axis=0
-        ).astype(np.uint8)
         detect = dict(params)
         detect["thresh"] = max(8, int(round(0.62 * threshold)))
         detect["min_area"] = max(2, int(params["min_area"] * 0.08))
@@ -1447,6 +1548,16 @@ class Track:
         corridor = np.zeros(frame_shape[:2], np.uint8)
         cv2.line(corridor, tuple(np.int32(start)), tuple(np.int32(end)),
                  255, max(3, int(round(2.0 * width))))
+        # Everything outside the corridor is zeroed below, so only take the
+        # (expensive) per-pixel median over the corridor's bounding box.
+        persistent = np.zeros(frame_shape[:2], np.uint8)
+        cx, cy, cw, ch = cv2.boundingRect(corridor)
+        if cw > 0 and ch > 0:
+            persistent[cy:cy + ch, cx:cx + cw] = np.median(
+                np.stack([frame[cy:cy + ch, cx:cx + cw]
+                          for frame in self.impact_residuals], axis=0),
+                axis=0,
+            ).astype(np.uint8)
         persistent = cv2.bitwise_and(persistent, corridor)
         candidates, _ = find_candidates(persistent, detect)
         if not candidates:
@@ -1526,11 +1637,48 @@ class Track:
                 continue
             score = (expected_error + perpendicular + 0.45 * axis_error
                      - 0.10 * cand.strength)
-            scored.append((score, tip))
+            scored.append((score, tip, None if compact else cand))
         if not scored:
             return None
-        tip = min(scored, key=lambda item: item[0])[1]
+        _, tip, cand = min(scored, key=lambda item: item[0])
+        if cand is not None:
+            refined = self._shaft_tip(persistent, cand, direction,
+                                      detect["thresh"])
+            # Only ever pull the point back onto the shaft body; the gates
+            # above were passed with the blob's own endpoint.
+            if (refined is not None and
+                    np.linalg.norm(refined - tip) <= max(width, 0.5 * cand.length)):
+                tip = refined
         return tuple(map(float, tip))
+
+    @staticmethod
+    def _shaft_tip(image, cand, direction, floor):
+        """Leading end of the bright shaft body inside a candidate's box.
+
+        The endpoint of a blob's bounding rectangle is only as good as the
+        blob. A target face is full of high-contrast ring edges, and after a
+        few camera warps the prearrival reference no longer cancels them
+        exactly: a faint arc of ring edge survives in the median residual,
+        touches the embedded shaft and joins its blob, and the rectangle's
+        end then lands 20 px out on the target face instead of at the
+        arrow. The shaft itself is by far the strongest change in the blob,
+        so take the leading end of the pixels that are at least half as
+        strong as it is.
+        """
+        bx, by, bw, bh = cand.box
+        patch = image[max(0, by):by + bh, max(0, bx):bx + bw]
+        values = patch[patch > floor]
+        if values.size < 3:
+            return None
+        level = max(float(floor), 0.5 * float(np.percentile(values, 90)))
+        ys, xs = np.nonzero(patch > level)
+        if len(xs) < 3:
+            return None
+        points = np.column_stack((xs + max(0, bx), ys + max(0, by))).astype(
+            np.float32)
+        projection = points @ np.float32(direction)
+        lead = points[projection >= float(projection.max()) - 1.5]
+        return lead.mean(axis=0)
 
     def apply_affine(self, matrix):
         """Keep state/history attached to the world while the camera moves."""
@@ -1561,9 +1709,9 @@ class Track:
         self.last_measurement = self.history[-1]
         if self.impact_wobble_observations:
             transformed = deque(maxlen=self.impact_wobble_observations.maxlen)
-            for frame, pivot, free, _, _ in self.impact_wobble_observations:
+            for frame, pivot, free, _, _, end in self.impact_wobble_observations:
                 points = cv2.transform(
-                    np.float32([pivot, free]).reshape(-1, 1, 2), matrix
+                    np.float32([pivot, free, end]).reshape(-1, 1, 2), matrix
                 ).reshape(-1, 2)
                 axis = points[1] - points[0]
                 transformed.append((
@@ -1571,6 +1719,7 @@ class Track:
                     tuple(map(float, points[1])),
                     float(np.degrees(np.arctan2(axis[1], axis[0]))),
                     float(np.linalg.norm(axis)),
+                    tuple(map(float, points[2])),
                 ))
             self.impact_wobble_observations = transformed
         if self.landing_hits:
@@ -1684,12 +1833,20 @@ class ShotResult:
         self.history = [tuple(map(float, p)) for p in points[:-1]]
         self.landing = tuple(map(float, points[-1]))
 
-    def as_dict(self, frame_shape, fps, scale=1.0):
+    def as_dict(self, frame_shape, fps, scale=1.0, frame_times=None):
         h, w = frame_shape[:2]
         source = [self.report_landing[0] / scale,
                   self.report_landing[1] / scale]
 
         def seconds(frame):
+            # Phone cameras record variable frame rate: frame N is not at
+            # N / average-fps, and the error grows along the clip. Use the
+            # decoder's presentation time for the frame whenever it is known,
+            # so a highlight cut or an overlay lands on the right image.
+            if frame_times:
+                t = frame_times.get(int(frame))
+                if t is not None:
+                    return round(t, 4)
             return round(max(0, frame - 1) / fps, 4)
 
         return {
@@ -1718,6 +1875,7 @@ class ShotResult:
                 for k, v in self.acquisition.items()
             },
             "path_frames": self.path_frames,
+            "path_seconds": [seconds(f) for f in self.path_frames],
             "path_px": [[round(x / scale, 1), round(y / scale, 1)]
                         for x, y in self.path_px],
             "scene": self.scene,
@@ -1771,6 +1929,41 @@ def rank_candidates(candidates, track, params, pred):
     return [cand for _, cand in scored]
 
 
+def has_fresh_motion(candidate):
+    """The blob also differs from the previous frame: something moved there."""
+    return (
+        getattr(candidate, "motion_fraction", 0.0) >= 0.08 and
+        getattr(candidate, "motion_strength", 0.0) >= max(
+            14.0, 0.90 * max(candidate.threshold, 1)
+        )
+    )
+
+
+def select_flight_candidate(ranked, track, frame_idx):
+    """The measurement that continues the flight this frame, or None.
+
+    Candidates are ranked by closeness to the prediction, but closeness is
+    not what separates the arrow from a target face. Once a track is live
+    the background stops updating and is warped with every camera move, so
+    the sharp ring edges of the target reappear in the residual as large,
+    bright, perfectly static blobs -- right where the arrow is heading. One
+    of those can sit nearer the forecast than the arrow itself and pass
+    every gate on brightness alone, and the track then follows the rings
+    instead of the arrow. A static blob may still continue a flight (a faint
+    arrow sometimes shows no frame-to-frame change), but never in preference
+    to a candidate on the same path that is actually moving.
+    """
+    fallback = None
+    for candidate in ranked:
+        if not candidate_continues_flight(track, candidate, frame_idx):
+            continue
+        if has_fresh_motion(candidate):
+            return candidate
+        if fallback is None:
+            fallback = candidate
+    return fallback
+
+
 def _flight_verdict(track, candidate, frame_idx):
     """True, or the name of the gate that rejected the candidate."""
     reason = []
@@ -1803,6 +1996,14 @@ def candidate_continues_flight(track, candidate, frame_idx, reason=None):
             max(26.0, 1.8 * candidate.threshold) or
             getattr(candidate, "motion_fraction", 0.0) < 0.15):
         return veto("stale_motion")
+    if track.misses == 1 and not has_fresh_motion(candidate):
+        # A missed frame is most often the arrow arriving: it has stopped,
+        # so it no longer continues the flight. What does continue the path
+        # just beyond it is the target face -- ring edges the warped, frozen
+        # background no longer cancels, bright enough to pass on residual
+        # alone and perfectly still. An arrow that is genuinely still flying
+        # after a dropout is at a new place and differs from the last frame.
+        return veto("stale_motion")
     if track.misses and track.recovery_count >= track.max_recoveries:
         # Repeated compression dropouts are common as the arrow gets smaller.
         # A lifetime recovery quota discarded even a clearly visible arrow.
@@ -1824,12 +2025,7 @@ def candidate_continues_flight(track, candidate, frame_idx, reason=None):
         candidate.threshold + (8.0 if track.misses else 3.0),
         ratio * max(candidate.threshold, 1),
     )
-    pairwise_motion = (
-        getattr(candidate, "motion_fraction", 0.0) >= 0.08 and
-        getattr(candidate, "motion_strength", 0.0) >= max(
-            14.0, 0.90 * max(candidate.threshold, 1)
-        )
-    )
+    pairwise_motion = has_fresh_motion(candidate)
     # A bright frozen-background edge is not fresh movement. Without this
     # stronger signal requirement a succession of target markings can look
     # like a plausible continuation after the real arrow has disappeared.
@@ -1936,7 +2132,7 @@ def draw_marks(img, track, cand, roi, locked, streak_line, sc,
         # evidence while the stable-pivot confirmation accumulates instead of
         # leaving the display frozen on the last in-flight point.
         if track.impact_wobble_observations:
-            _, pivot, free, _, _ = track.impact_wobble_observations[-1]
+            _, pivot, free, _, _, _ = track.impact_wobble_observations[-1]
             pivot = tuple(np.int32(pivot))
             free = tuple(np.int32(free))
             cv2.line(img, free, pivot, (0, 220, 255), th, cv2.LINE_AA)
@@ -2440,7 +2636,80 @@ def _transform_roi(roi, matrix, frame_shape):
     return (x0, y0, x1 - x0, y1 - y0)
 
 
-def main():
+def _open_capture(src):
+    cap = cv2.VideoCapture(src)
+    # Phones store portrait video as landscape pixels plus a rotation tag.
+    # Ask for the rotation to be applied so coordinates are reported in the
+    # orientation the video is actually shown in (FFmpeg does this by
+    # default; say so explicitly rather than depend on the backend).
+    orientation_auto = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
+    if orientation_auto is not None and cap.isOpened():
+        cap.set(orientation_auto, 1)
+    return cap
+
+
+def _capture_rotation(cap):
+    """Rotation, in degrees, the decoder applied from the file's metadata."""
+    prop = getattr(cv2, "CAP_PROP_ORIENTATION_META", None)
+    if prop is None:
+        return 0
+    value = cap.get(prop)
+    return int(round(value)) % 360 if np.isfinite(value) else 0
+
+
+def _relative_frame_times(frame_times, fps):
+    """Presentation times, relative to frame 1, or None if not trustworthy.
+
+    Some backends and live sources report 0 or garbage for every frame; a
+    clock that does not move forward is worse than the nominal frame rate.
+    """
+    if len(frame_times) < 2:
+        return None
+    frames = sorted(frame_times)
+    times = np.float64([frame_times[f] for f in frames])
+    if (not np.isfinite(times).all() or np.any(np.diff(times) < 0) or
+            times[-1] - times[0] <= 0):
+        return None
+    base = times[0] - (frames[0] - 1) / float(fps)
+    return {f: float(t - base) for f, t in zip(frames, times)}
+
+
+def _write_report(path, summary):
+    """Write the JSON report atomically.
+
+    Callers typically poll for this file. Writing it in place lets a poller
+    read a half-written document and fail to parse it; a rename is atomic.
+    """
+    report_path = Path(path)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = report_path.with_name(f".{report_path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(summary, indent=2) + "\n")
+    os.replace(tmp, report_path)
+    return report_path
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+    try:
+        _track(args)
+    except BaseException as exc:
+        # Whatever is waiting for the report -- an app showing "preparing
+        # highlights", a job queue -- must hear that the analysis ended, not
+        # wait forever for a file that will never appear.
+        if args.report:
+            message = (exc.code if isinstance(exc, SystemExit)
+                       else f"{type(exc).__name__}: {exc}")
+            if not (isinstance(exc, SystemExit) and exc.code in (None, 0)):
+                _write_report(args.report, {
+                    "status": "error",
+                    "error": str(message or type(exc).__name__),
+                    "source": str(args.source),
+                    "shots": [],
+                })
+        raise
+
+
+def _parse_args(argv=None):
     ap = argparse.ArgumentParser(
         description="Track fast arrows and retain their landing/impact point."
     )
@@ -2479,13 +2748,15 @@ def main():
                     help="stop after this many frames (0 processes the full source)")
     ap.add_argument("--verbose", action="store_true",
                     help="print per-frame tracking diagnostics")
-    args = ap.parse_args()
+    return ap.parse_args(argv)
 
+
+def _track(args):
     if args.scale <= 0:
         raise SystemExit("--scale must be greater than zero")
     src = int(args.source) if args.source.isdigit() else args.source
     is_file = not isinstance(src, int)
-    cap = cv2.VideoCapture(src)
+    cap = _open_capture(src)
     if not cap.isOpened():
         raise SystemExit(f"could not open source: {args.source}")
 
@@ -2493,11 +2764,18 @@ def main():
     if not ok:
         raise SystemExit(f"no frames could be read from: {args.source}")
     source_size = [int(probe.shape[1]), int(probe.shape[0])]
+    rotation = _capture_rotation(cap)
     if args.scale != 1.0:
         probe = cv2.resize(probe, None, fx=args.scale, fy=args.scale,
                            interpolation=cv2.INTER_AREA)
     if is_file:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        # Reopen rather than seek back: seeking HEVC/H.264 with B-frames to
+        # frame 0 is not guaranteed to land exactly on the first frame.
+        cap.release()
+        cap = _open_capture(src)
+        if not cap.isOpened():
+            raise SystemExit(f"could not reopen source: {args.source}")
+    frame_times = {}
 
     src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     if not 1.0 <= src_fps <= 1000.0:
@@ -2723,6 +3001,10 @@ def main():
                     frame = cv2.resize(frame, None, fx=args.scale, fy=args.scale,
                                        interpolation=cv2.INTER_AREA)
                 frame_idx += 1
+                if is_file:
+                    frame_times[frame_idx] = (
+                        cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+                    )
                 frame_start = time.time()
                 if rail is not None:
                     for key, _ in TRACKBARS:
@@ -2905,11 +3187,8 @@ def main():
                         # Validate candidates in ranked order.  Previously the
                         # nearest distractor could fail validation and hide a
                         # valid arrow candidate immediately behind it.
-                        for candidate in ranked:
-                            if candidate_continues_flight(
-                                    track, candidate, frame_idx):
-                                best = candidate
-                                break
+                        best = select_flight_candidate(ranked, track,
+                                                       frame_idx)
 
                         if args.verbose:
                             predicted, _, fit_rms = \
@@ -3199,6 +3478,7 @@ def main():
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             prev_gray = background = track = None
             completed.clear()
+            frame_times.clear()
             acquirer.clear()
             locked = False
             ended = paused = False
@@ -3250,9 +3530,31 @@ def main():
                           False, scene)
         completed.append(shot)
 
+    times = _relative_frame_times(frame_times, src_fps)
+    warnings = []
+    if min(source_size) < LOW_RESOLUTION_SIDE:
+        # Measured on synthetic 360x640 phone clips: the arrow is about two
+        # pixels wide, and after blur and compression its signal sits below
+        # the acquisition floor for most of the flight, so shots are missed.
+        warnings.append(
+            f"low_resolution: {source_size[0]}x{source_size[1]} source; "
+            f"arrows are only a few pixels wide below "
+            f"{LOW_RESOLUTION_SIDE}p and shots may be missed. Record at "
+            f"1080p or higher."
+        )
     summary = {
+        "status": "ok",
         "source": str(args.source),
         "fps": round(float(src_fps), 6),
+        # Seconds come from each frame's presentation timestamp when the
+        # container provides one ("container"), else frame / fps ("nominal").
+        "timestamps": "container" if times else "nominal",
+        "duration_seconds": round(
+            (times[max(times)] + 1.0 / src_fps) if times
+            else frame_idx / float(src_fps), 4),
+        # Frames are analysed after the file's rotation tag is applied, so
+        # every coordinate below is in display orientation (source_size).
+        "rotation_applied_degrees": rotation,
         "source_size": source_size,
         "working_size": [int(probe.shape[1]), int(probe.shape[0])],
         "scale": args.scale,
@@ -3262,13 +3564,12 @@ def main():
         # them, so a cut retires them from the overlay while the report keeps
         # them. A surprising count here explains missing on-screen marks.
         "scenes": int(scene) + 1,
-        "shots": [shot.as_dict(probe.shape, src_fps, args.scale)
+        "shots": [shot.as_dict(probe.shape, src_fps, args.scale, times)
                   for shot in completed],
+        "warnings": warnings,
     }
     if args.report:
-        report_path = Path(args.report)
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(summary, indent=2) + "\n")
+        report_path = _write_report(args.report, summary)
         print(f"saved report {report_path}")
     if args.headless:
         print(json.dumps(summary, indent=2))
