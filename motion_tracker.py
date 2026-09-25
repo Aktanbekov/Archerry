@@ -68,6 +68,30 @@ DEFAULTS = {
 # resolution and source FPS in main().
 ACQUIRE_CONFIRM_FRAMES = 3
 ACQUIRE_MAX_HYPOTHESES = 24
+# Three blobs that line up mean very different things in a still frame and in
+# one where wind is shaking a hillside of scrub. In the quiet case a chain of
+# three is strong evidence; where hundreds of blobs are appearing every frame,
+# some trio of them lines up by luck alone, and that is what manufactures
+# confident-looking "flights" out of moving foliage. So the bar rises with the
+# clutter instead of staying fixed: a real arrow in wind is still visible for
+# many frames and can pay the higher price, while a coincidence rarely
+# survives being asked for a fourth and fifth point.
+ACQUIRE_CLUTTER_CANDIDATES = 20   # high-signal blobs before evidence must grow
+ACQUIRE_CLUTTER_RESIDUAL = 0.003  # fraction of frame differing from background
+ACQUIRE_CLUTTER_CONFIRM_FRAMES = 5
+# Tried and reverted: relaxing the acquisition speed floor in quiet frames.
+# session05's 2:19 shot flies nearly away from the camera at a distant
+# backstop and crawls at 13-17 px/frame, so no three consecutive observations
+# ever clear the 15 px/frame floor and the shot is never acquired, though the
+# arrow is plainly visible and lands in frame. Dropping the floor to 0.65x in
+# quiet frames does find it -- and costs seven real shots on session1, four of
+# them acquired in frames that were not quiet at all: the slow chains that now
+# confirm create tracks which never become shots but do change what the
+# tracker is doing when the genuine shot arrives. Raising the confirmation
+# length for slow chains did not recover them. Left as is: the floor is worth
+# one long-range miss per session until there is a way to admit a slow flight
+# without letting slow coincidences start tracks.
+ACQUIRE_SIGNAL_RATIO = 1.50
 REF_FPS = 60.0
 REF_MIN_SPEED = 15.0       # px/frame at REF_DIAG and REF_FPS
 MAX_TURN_DEG = 38.0
@@ -693,9 +717,9 @@ class TrajectoryAcquirer:
         return penalty
 
     @staticmethod
-    def _confirmed(tracklet, min_speed):
+    def _confirmed(tracklet, min_speed, min_observations=ACQUIRE_CONFIRM_FRAMES):
         obs = tracklet.observations
-        if len(obs) < 3:
+        if len(obs) < max(3, int(min_observations)):
             return False
         vx, vy = tracklet.velocity
         speed = float(np.hypot(vx, vy))
@@ -711,7 +735,8 @@ class TrajectoryAcquirer:
         linearity = singular[1] / max(singular[0], 1e-6) if len(singular) > 1 else 0.0
         return linearity < 0.35 and tracklet.score / (len(obs) - 1) < 5.0
 
-    def update(self, candidates, frame, min_speed, frame_shape):
+    def update(self, candidates, frame, min_speed, frame_shape,
+               min_observations=ACQUIRE_CONFIRM_FRAMES):
         diag = float(np.hypot(*frame_shape[:2]))
         max_speed = 12.0 * min_speed
         # Large contours and long edges get plenty of raw score; cap aspect so
@@ -724,7 +749,8 @@ class TrajectoryAcquirer:
             # the real acquisition filtering, so keep those lower-contrast
             # candidates in the beam instead of discarding the arrow before
             # trajectory confirmation has a chance to evaluate it.
-            if c.strength >= max(20.0, 1.50 * max(c.threshold, 1))
+            if c.strength >= max(20.0,
+                                 ACQUIRE_SIGNAL_RATIO * max(c.threshold, 1))
         ]
         ranked = sorted(
             high_signal,
@@ -771,7 +797,8 @@ class TrajectoryAcquirer:
                 break
         self.hypotheses = kept
 
-        confirmed = [h for h in extended if self._confirmed(h, min_speed)]
+        confirmed = [h for h in extended
+                     if self._confirmed(h, min_speed, min_observations)]
         if not confirmed:
             return None
         confirmed.sort(key=lambda h: (-len(h.observations), h.score))
@@ -1032,8 +1059,19 @@ class Track:
             pred = tuple(map(float, points[-1] + max(0.0, t) * recent))
         return pred, velocity, rms
 
-    def measurement_is_flight(self, cand, frame_idx):
-        """Reject nearby background blobs that do not continue the trajectory."""
+    def measurement_is_flight(self, cand, frame_idx, reason=None):
+        """Reject nearby background blobs that do not continue the trajectory.
+
+        ``reason`` is an optional single-element list that receives the name of
+        the gate that rejected the candidate. Which gate said no is the whole
+        diagnosis when a visible arrow is dropped mid-flight, and it cannot be
+        recovered from the outside: the corridor is built from a fit over the
+        track's own history.
+        """
+        def veto(name):
+            if reason is not None:
+                reason[:] = [name]
+            return False
         dt = max(1, int(frame_idx) - self.last_frame)
         dx = (cand.cx - self.last_measurement[0]) / dt
         dy = (cand.cy - self.last_measurement[1]) / dt
@@ -1056,6 +1094,22 @@ class Track:
                           2.8 * fit_rms + base)
         cross_limit = max(base, 0.24 * expected_speed * dt,
                           2.0 * fit_rms + 0.5 * base)
+        # An arrow flying away from the camera decelerates in the image, and a
+        # quadratic fitted through that deceleration keeps extrapolating it:
+        # the forecast slows and bends harder than the arrow does. Simply
+        # continuing the last measured velocity is an equally defensible
+        # forecast, and the gap between the two is what the curvature model is
+        # actually asserting. Rejecting a candidate that sits between them
+        # says more about the fit than about the arrow, so the corridor is at
+        # least as wide as the disagreement. Where the two models agree this
+        # adds nothing, which is most of a flight.
+        mvx, mvy = self.measured_velocity
+        model_spread = float(np.hypot(
+            expected[0] - (self.last_measurement[0] + mvx * dt),
+            expected[1] - (self.last_measurement[1] + mvy * dt),
+        ))
+        along_limit += model_spread
+        cross_limit += model_spread
 
         # Some phone exports duplicate/interpolate frames.  On those frames a
         # strongly moving arrow can have a nearly stationary centroid and an
@@ -1084,25 +1138,26 @@ class Track:
         # while requiring its displacement to remain inside the independently
         # fitted path corridor below.
         if speed < max(1.5, 0.07 * self.peak_speed) and not slow_hold:
-            return False
+            return veto("too_slow")
         if speed > 2.4 * max(recent_speed, expected_speed,
                              self.peak_speed * 0.5):
-            return False
+            return veto("too_fast")
         if speed > 0.0 and expected_speed > 1.0:
             direction_error = abs((
                 np.degrees(np.arctan2(dy, dx)) -
                 np.degrees(np.arctan2(vy, vx)) + 180.0
             ) % 360.0 - 180.0)
             if direction_error > 45.0 and not slow_hold:
-                return False
+                return veto("direction")
         if along_error > along_limit or cross_error > cross_limit:
-            return False
+            return veto("along_corridor" if along_error > along_limit
+                        else "cross_corridor")
 
         if cand.aspect >= 1.35:
             direction_angle = float(np.degrees(np.arctan2(vy, vx)))
             if (angle_difference(cand.angle, direction_angle) > 82.0 and
                     not slow_hold):
-                return False
+                return veto("streak_angle")
         return True
 
     def begin_impact_search(self, frame_idx):
@@ -1563,6 +1618,7 @@ class ShotResult:
         "shot_id", "start_frame", "last_visible_frame", "impact_frame",
         "confirmed_frame", "end_frame", "history", "landing",
         "report_landing", "confidence", "scene",
+        "path_px", "path_frames", "peak_speed", "acquisition",
     )
 
     def __init__(self, shot_id, track, end_frame, frame_shape, persistent, scene,
@@ -1576,6 +1632,17 @@ class ShotResult:
         # impact frame instead of the later persistence timeout.
         self.end_frame = self.impact_frame
         self.history = list(track.history)
+        # The measured path, in the coordinate system of the impact frame:
+        # the live track is warped forward by apply_affine as the camera
+        # moves, so this is where those measurements land in the frame the
+        # landing is reported against. ``history`` keeps being warped after
+        # this point, as later scenes move the completed mark around; these
+        # two stop here, which is what lets a report be audited afterwards.
+        self.path_px = [(round(float(x), 1), round(float(y), 1))
+                        for x, y in track.history]
+        self.path_frames = [int(f) for f in track.frame_history]
+        self.peak_speed = float(track.peak_speed)
+        self.acquisition = dict(getattr(track, "acquisition", None) or {})
         h, w = frame_shape[:2]
         if landing is not None:
             landing = np.float32(landing)
@@ -1645,6 +1712,14 @@ class ShotResult:
                                    round(self.report_landing[1] / h, 6)],
             "confidence": self.confidence,
             "visible_points": len(self.history),
+            "peak_speed_px_per_frame": round(self.peak_speed, 2),
+            "acquisition": {
+                k: (round(v, 5) if isinstance(v, float) else v)
+                for k, v in self.acquisition.items()
+            },
+            "path_frames": self.path_frames,
+            "path_px": [[round(x / scale, 1), round(y / scale, 1)]
+                        for x, y in self.path_px],
             "scene": self.scene,
         }
 
@@ -1696,21 +1771,38 @@ def rank_candidates(candidates, track, params, pred):
     return [cand for _, cand in scored]
 
 
+def _flight_verdict(track, candidate, frame_idx):
+    """True, or the name of the gate that rejected the candidate."""
+    reason = []
+    if candidate_continues_flight(track, candidate, frame_idx, reason):
+        return True
+    return reason[0] if reason else False
+
+
 def pick_best(candidates, track, params, pred):
     """Backward-compatible single best-candidate helper."""
     ranked = rank_candidates(candidates, track, params, pred)
     return ranked[0] if ranked else None
 
 
-def candidate_continues_flight(track, candidate, frame_idx):
-    """Apply signal, dropout and physical gates for a locked track."""
-    if track.misses > 3:
+def candidate_continues_flight(track, candidate, frame_idx, reason=None):
+    """Apply signal, dropout and physical gates for a locked track.
+
+    ``reason`` is an optional single-element list naming the gate that said
+    no, for --verbose. See Track.measurement_is_flight.
+    """
+    def veto(name):
+        if reason is not None:
+            reason[:] = [name]
         return False
+
+    if track.misses > 3:
+        return veto("dropout_budget")
     if track.misses >= 2 and (
             getattr(candidate, "motion_strength", 0.0) <
             max(26.0, 1.8 * candidate.threshold) or
             getattr(candidate, "motion_fraction", 0.0) < 0.15):
-        return False
+        return veto("stale_motion")
     if track.misses and track.recovery_count >= track.max_recoveries:
         # Repeated compression dropouts are common as the arrow gets smaller.
         # A lifetime recovery quota discarded even a clearly visible arrow.
@@ -1726,7 +1818,7 @@ def candidate_continues_flight(track, candidate, frame_idx):
         )
         if not fresh_motion or error > max(4.0, 0.55 * np.hypot(*velocity)
                                           + 2.0 * rms):
-            return False
+            return veto("recovery_quota")
     ratio = 1.50 if track.misses else 1.38
     signal_floor = max(
         candidate.threshold + (8.0 if track.misses else 3.0),
@@ -1743,8 +1835,9 @@ def candidate_continues_flight(track, candidate, frame_idx):
     # like a plausible continuation after the real arrow has disappeared.
     static_signal = candidate.strength >= max(signal_floor,
                                                1.8 * candidate.threshold)
-    return ((static_signal or pairwise_motion) and
-            track.measurement_is_flight(candidate, frame_idx))
+    if not (static_signal or pairwise_motion):
+        return veto("signal_floor")
+    return track.measurement_is_flight(candidate, frame_idx, reason)
 
 
 # --------------------------------------------------------------------------
@@ -2775,6 +2868,37 @@ def main():
                             ))
 
                     raw_candidates = list(candidates)
+                    # How noisy is this frame? Both numbers say "how much of
+                    # the picture is moving that is not an arrow": the blob
+                    # count is what the acquisition beam actually has to choose
+                    # between, and the residual fraction catches a stale
+                    # background -- a camera move -- which lights up texture
+                    # everywhere without producing countable blobs.
+                    high_signal_count = sum(
+                        1 for candidate in raw_candidates
+                        if candidate.strength >= max(
+                            20.0, 1.50 * max(candidate.threshold, 1))
+                    )
+                    residual_view = residual[vy0:vy1, vx0:vx1]
+                    residual_fraction = (
+                        float(np.mean(residual_view > max(22, adaptive)))
+                        if residual_view.size else 1.0
+                    )
+                    cluttered = (
+                        high_signal_count > ACQUIRE_CLUTTER_CANDIDATES or
+                        residual_fraction > ACQUIRE_CLUTTER_RESIDUAL
+                    )
+                    # Reported, not acted on. A pan is not a hard cut, so the
+                    # stabiliser follows it and every other signal stays quiet
+                    # while the path it hands back is the world moving. Vetoing
+                    # acquisition on it was tried and cost two real shots for
+                    # every false one it removed: arrows do get shot from a
+                    # drifting hand. It stays in the report because it is what
+                    # identifies that failure when it happens.
+                    camera_shift = (
+                        0.0 if matrix is None
+                        else float(np.hypot(matrix[0, 2], matrix[1, 2]))
+                    )
                     ranked = rank_candidates(candidates, track, params, pred)
                     best = ranked[0] if track is None and ranked else None
                     if track is not None:
@@ -2798,9 +2922,8 @@ def main():
                                  candidate.threshold,
                                  round(candidate.motion_strength, 1),
                                  round(candidate.motion_fraction, 2),
-                                 candidate_continues_flight(
-                                     track, candidate, frame_idx
-                                 ))
+                                 _flight_verdict(track, candidate,
+                                                 frame_idx))
                                 for candidate in ranked[:5]
                             ]
                             rejected_preview = [
@@ -2809,8 +2932,8 @@ def main():
                                  round(candidate.aspect, 2),
                                  round(candidate.strength, 1),
                                  candidate.threshold,
-                                 candidate_continues_flight(
-                                     track, candidate, frame_idx))
+                                 _flight_verdict(track, candidate,
+                                                 frame_idx))
                                 for candidate in raw_candidates
                                 if candidate not in ranked
                             ][:5]
@@ -2891,6 +3014,25 @@ def main():
                                 background = gray.astype(np.float32)
                                 cooldown = max(5, int(round(0.25 * src_fps)))
                     elif not disturbed:
+                        # Why a flight never started is as much a question as
+                        # why a live one was dropped, and nothing else in the
+                        # output answers it. Stay quiet on the genuinely empty
+                        # frames so the interesting ones are readable.
+                        if args.verbose and (acquirer.hypotheses or
+                                             high_signal_count):
+                            beam = sorted(
+                                (len(h.observations)
+                                 for h in acquirer.hypotheses), reverse=True
+                            )[:4]
+                            print(
+                                f"frame {frame_idx}: idle cands="
+                                f"{len(raw_candidates)} high={high_signal_count}"
+                                f" clutter={int(cluttered)} cooldown={cooldown}"
+                                f" ready_in="
+                                f"{max(0, acquisition_ready_frame - frame_idx)}"
+                                f" beam={beam}"
+                                f" top={[(round(c.cx), round(c.cy), round(c.area), round(c.aspect, 2), round(c.angle, 1), round(c.strength)) for c in sorted(raw_candidates, key=lambda c: -c.strength)[:4]]}"
+                            )
                         if frame_idx < acquisition_ready_frame:
                             acquirer.clear()
                         elif cooldown > 0:
@@ -2900,6 +3042,10 @@ def main():
                             observations = acquirer.update(
                                 candidates, frame_idx, min_flight_speed,
                                 gray.shape,
+                                min_observations=(
+                                    ACQUIRE_CLUTTER_CONFIRM_FRAMES if cluttered
+                                    else ACQUIRE_CONFIRM_FRAMES
+                                ),
                             )
                             if observations is not None:
                                 track = Track.from_observations(
@@ -2911,6 +3057,22 @@ def main():
                                     ),
                                 )
                                 track.remember_impact_background(aligned, params)
+                                # Context the acquisition was made in. A chain
+                                # of three blobs means something very different
+                                # in a still frame than in one where wind or a
+                                # camera move is lighting up hundreds, so the
+                                # report carries the conditions alongside the
+                                # path.
+                                track.acquisition = {
+                                    "candidates": len(raw_candidates),
+                                    "high_signal": high_signal_count,
+                                    "adaptive_threshold": int(adaptive),
+                                    "residual_fraction": residual_fraction,
+                                    "changed_fraction": float(changed_fraction),
+                                    "cluttered": bool(cluttered),
+                                    "camera_shift_px": round(camera_shift, 3),
+                                    "observations": len(observations),
+                                }
                                 print(f"track confirmed at frame {frame_idx} "
                                       f"from {len(observations)} observations "
                                       f"v={np.hypot(*track.velocity):.1f} "

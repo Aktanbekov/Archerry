@@ -29,6 +29,61 @@ def established_track():
     return tracker.Track.from_observations(observations, max_recoveries=1)
 
 
+class DeceleratingFlightTests(unittest.TestCase):
+    """An arrow flying away from the camera slows in the image.
+
+    These are the measured centroids from session05 frames 11866-11874. A
+    quadratic fitted through that deceleration forecast the arrow would slow
+    to ~10 px/frame and bend harder than it did; the arrow -- the strongest
+    blob in the frame, carrying fresh pairwise motion -- then sat 12 px
+    off-axis from a cross-track corridor 7.5 px wide and was rejected. Two
+    such rejections spent the dropout budget and the track died 30 frames
+    early, reporting its landing where it lost the arrow instead of where the
+    arrow stopped.
+    """
+
+    HISTORY = [
+        (996, 485), (960, 498), (936, 510), (916.2, 519.6),
+        (893.8, 530.5), (878.0, 538.7), (863.7, 546.3), (854.0, 559.4),
+    ]
+    FIRST_FRAME = 11866
+    NEXT_FRAME = 11874
+
+    def flight(self):
+        observations = [
+            tracker.Observation(self.FIRST_FRAME + index,
+                                moving_candidate(int(x), int(y)))
+            for index, (x, y) in enumerate(self.HISTORY)
+        ]
+        return tracker.Track.from_observations(observations, max_recoveries=1)
+
+    def test_arrow_is_kept_when_the_fit_over_predicts_deceleration(self):
+        track = self.flight()
+        # Where the arrow actually was on frame 11874.
+        arrow = moving_candidate(832, 567, motion_strength=83,
+                                 motion_fraction=0.52)
+        reason = []
+        self.assertTrue(
+            track.measurement_is_flight(arrow, self.NEXT_FRAME, reason),
+            f"the visible arrow was dropped by the {reason} gate",
+        )
+
+    def test_widening_does_not_admit_a_blob_off_the_path(self):
+        track = self.flight()
+        for label, (x, y) in (("below", (832, 640)),
+                              ("beside", (869, 578)),
+                              ("behind", (880, 545))):
+            with self.subTest(label):
+                reason = []
+                self.assertFalse(
+                    track.measurement_is_flight(
+                        moving_candidate(x, y), self.NEXT_FRAME, reason),
+                    "allowing for a disagreeing fit must not admit "
+                    "every nearby blob",
+                )
+                self.assertTrue(reason, "a rejection must name its gate")
+
+
 class FlightCandidateRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.params = dict(tracker.DEFAULTS)
