@@ -33,7 +33,7 @@ struct WelcomeView: View {
 
             onboardingPage(
                 title: "Replay your shots",
-                subtitle: "Archerry finds shots by their sound so you can jump to the highlights.",
+                subtitle: "Archerry follows each arrow in your video so you can jump to the highlights.",
                 artwork: highlightsArtwork
             )
             .tag(3)

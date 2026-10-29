@@ -22,7 +22,7 @@ struct SettingsView: View {
                             }
                             Slider(value: $settings.detectionSensitivity, in: 0.2...1)
                                 .tint(Palette.accent)
-                            Text("Shots are found by their sound. Higher sensitivity hears quieter shots, but more other sharp sounds too.")
+                            Text("The camera finds your arrows. The sound of the release confirms the ones it barely saw. Higher sensitivity hears quieter releases, but more other sharp sounds too.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(Palette.textTertiary)
                         }
@@ -67,7 +67,7 @@ struct SettingsView: View {
                 SectionCard(title: "About") {
                     VStack(spacing: 12) {
                         SummaryRow(label: "Version", value: appVersion)
-                        SummaryRow(label: "Shot detection", value: "On-device, by sound")
+                        SummaryRow(label: "Shot detection", value: "On-device, by camera")
                         Divider().overlay(Palette.stroke)
                         Link(destination: LegalLinks.privacyPolicy) {
                             HStack {
