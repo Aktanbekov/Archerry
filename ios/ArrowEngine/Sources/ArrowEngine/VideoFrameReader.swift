@@ -1,0 +1,81 @@
+import AVFoundation
+import CoreMedia
+import CoreVideo
+
+/// What the tracker needs to know about a video track.
+public struct VideoTrackInfo: Sendable {
+    /// Size of the decoded buffers, before rotation.
+    public var naturalSize: CGSize
+    public var preferredTransform: CGAffineTransform
+    public var nominalFrameRate: Double
+    public var duration: Double
+    /// Clockwise degrees (0, 90, 180, 270) that turn decoded buffers upright,
+    /// from the track's preferred transform. Mirroring is ignored.
+    public var rotation: Int
+    /// Size of the upright picture, which every tracker coordinate refers to.
+    public var uprightSize: CGSize
+
+    public static func rotation(of transform: CGAffineTransform) -> Int {
+        let degrees = atan2(transform.b, transform.a) * 180 / .pi
+        let quarter = Int((degrees / 90).rounded())
+        return ((quarter * 90) % 360 + 360) % 360
+    }
+}
+
+/// Decodes a video's frames in order as video-range 4:2:0 buffers: the
+/// format the camera records and the tracker reads luma from. Shared by the
+/// app and the arrow-track harness, so both see the same pixels.
+public final class VideoFrameReader {
+    public enum Failure: Error {
+        case noVideo
+        case unreadable
+    }
+
+    public static func info(of asset: AVAsset) async throws -> VideoTrackInfo {
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Failure.noVideo }
+        let (size, transform, rate) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
+        let duration = try await asset.load(.duration).seconds
+        let rotation = VideoTrackInfo.rotation(of: transform)
+        let upright = rotation % 180 == 0 ? size : CGSize(width: size.height, height: size.width)
+        return VideoTrackInfo(
+            naturalSize: size,
+            preferredTransform: transform,
+            nominalFrameRate: Double(rate),
+            duration: duration,
+            rotation: rotation,
+            uprightSize: upright
+        )
+    }
+
+    private let asset: AVAsset
+
+    public init(asset: AVAsset) {
+        self.asset = asset
+    }
+
+    /// Calls `body` with each frame and its presentation time, in order,
+    /// until the video ends or `body` returns false.
+    public func forEachFrame(_ body: (CVPixelBuffer, CMTime) throws -> Bool) async throws {
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Failure.noVideo }
+        let reader: AVAssetReader
+        do {
+            reader = try AVAssetReader(asset: asset)
+        } catch {
+            throw Failure.unreadable
+        }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw Failure.unreadable }
+        reader.add(output)
+        guard reader.startReading() else { throw Failure.unreadable }
+        defer { reader.cancelReading() }
+        while let sample = output.copyNextSampleBuffer() {
+            guard let buffer = CMSampleBufferGetImageBuffer(sample) else { continue }
+            let time = CMSampleBufferGetPresentationTimeStamp(sample)
+            if try !body(buffer, time) { return }
+        }
+        if reader.status == .failed { throw Failure.unreadable }
+    }
+}

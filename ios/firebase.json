@@ -1,0 +1,9 @@
+{
+  "hosting": {
+    "public": "legal",
+    "cleanUrls": true,
+    "redirects": [
+      { "source": "/", "destination": "/privacy", "type": 302 }
+    ]
+  }
+}

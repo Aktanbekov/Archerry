@@ -1,0 +1,83 @@
+{
+  "notes": [
+    "The holdout: eight one-arrow clips, scored together with session1 but never tuned on. Each entry in clips has the shape of session1_truth.json (video, expected_shots, shots), so shot_regression.py's load_truth and match can score a clip's report unchanged.",
+    "Frames are the tracker's frame numbers (1-based); seconds are (frame - 1) / 30, as in its report. Every clip is 30 fps but carries 15 fps of picture: every other frame repeats the one before.",
+    "video_s is what the matcher pairs a detected flight with, as in session1, but anchored on the first flight frame: video_s = (flight[0] - 1) / 30. session1's is the release sound, 0.01-0.9 s before its flights start. These clips mostly hear no release (captures/<clip>_sounds.json): EX2-4 and 0908-3/4 hear nothing, 0908-1's one sound is its impact, and EX1's one sound, at 12.42 s, is 1.21 s before its first flight frame, so a correct detection anchored there would fall just outside the matcher's 1.2 s window. A detection matches when it starts within [video_s - 0.25, video_s + 1.2].",
+    "flight is the first and last frame the arrow is visible in the air; impact is the first frame it is in the target, or null when that is never seen. 0908-1..4's flight, impact, tip and hidden_tip are copied from landing_clips_truth.json, with its notes.",
+    "In 0908-2 and 0908-4 the impact frame (81, 76) repeats the last flight frame's picture exactly; the first new picture with the arrow in the backstop is 82 and 77. Copied unchanged.",
+    "tip is the embedded tip in pixels of the 1080x1920 frame (0908 clips only). EX1-4 have none.",
+    "EX1-4 were read off the frames on 2026-10-28. Each arrow comes in at the left edge, large, and shrinks as it flies away from the camera. None is seen landing: each is last seen, a few px long, at the top edge of the near bale (x 336-500, y 1468-1502), and the next picture shows nothing there or further along its line, then or later. So their impact is null. Before the first flight frame no arrow shows anywhere along the left or top edge.",
+    "arrow_px lists [frame, x, y] points on the arrow (shaft or fletching) in each flight frame, read from the candidate cache's blobs (tracker/candidates.py) and checked against the frames; shot_regression.py --path checks a detection's path against them. Not yet labelled for 0908-1..4.",
+    "The user confirmed the EX1-4 labels (flight frames and arrow_px) from a contact sheet on 2026-10-29."
+  ],
+  "clips": [
+    {
+      "video": "example_videos/0908-1.mp4",
+      "expected_shots": 1,
+      "shots": [
+        {"id": 1, "video_s": 6.57, "flight": [198, 208], "impact": 210, "tip": [410, 914],
+         "note": "camera zooms in over frames 40-165 and is still from 160 to 270; insects cross the frame at 232-270"}
+      ]
+    },
+    {
+      "video": "example_videos/0908-2.mp4",
+      "expected_shots": 1,
+      "shots": [
+        {"id": 1, "video_s": 2.37, "flight": [72, 80], "impact": 81, "tip": null, "hidden_tip": [550, 950],
+         "note": "shaft visible right of the cone in 82-86, fletching left of it in 88-95; insects cross the bottom at 184-198. hidden_tip is a rough guess, not scored"}
+      ]
+    },
+    {
+      "video": "example_videos/0908-3.mp4",
+      "expected_shots": 1,
+      "shots": [
+        {"id": 1, "video_s": 3.23, "flight": [98, 104], "impact": 106, "tip": [363, 1045],
+         "note": "lands nearly end-on beside the cone base; knocks an older purple-fletched arrow into a wobble"}
+      ]
+    },
+    {
+      "video": "example_videos/0908-4.mp4",
+      "expected_shots": 1,
+      "shots": [
+        {"id": 1, "video_s": 2.27, "flight": [69, 75], "impact": 76, "tip": [375, 722],
+         "note": "streaks of 2,000-9,000 px^2 in flight; lands beside a panel seam that shakes; an older pink-fletched arrow wobbles below"}
+      ]
+    },
+    {
+      "video": "example_videos/EX1/EX1-1.mp4",
+      "expected_shots": 1,
+      "shots": [
+        {"id": 1, "video_s": 13.63, "flight": [410, 416], "impact": null, "tip": null,
+         "arrow_px": [[410, 72, 1048], [412, 190, 1242], [414, 282, 1389], [416, 336, 1490]],
+         "note": "enters at the left edge in 410; last seen in 416 at the top of the near bale, gone in 418. A sound is heard at 12.42 s"}
+      ]
+    },
+    {
+      "video": "example_videos/EX2/EX2-1.mp4",
+      "expected_shots": 1,
+      "shots": [
+        {"id": 1, "video_s": 9.57, "flight": [288, 296], "impact": null, "tip": null,
+         "arrow_px": [[288, 103, 966], [290, 210, 1165], [292, 285, 1300], [294, 345, 1411], [296, 379, 1484]],
+         "note": "green fletching; last seen in 296 at the top of the near bale, gone in 298. No sound heard"}
+      ]
+    },
+    {
+      "video": "example_videos/EX3/EX3-1.mp4",
+      "expected_shots": 1,
+      "shots": [
+        {"id": 1, "video_s": 7.03, "flight": [212, 224], "impact": null, "tip": null,
+         "arrow_px": [[212, 13, 848], [214, 120, 1030], [216, 200, 1187], [218, 243, 1284], [220, 299, 1388], [222, 331, 1455], [224, 351, 1502]],
+         "note": "only its shaft shows in 212, at the left edge inside the tracker's 60 px border; birds cross the sky at y 360-500 in 194-228. Last seen in 224 at the top of the near bale, a dot of about 35 px^2, gone in 226. No sound heard"}
+      ]
+    },
+    {
+      "video": "example_videos/EX4/EX4-1.mp4",
+      "expected_shots": 1,
+      "shots": [
+        {"id": 1, "video_s": 5.17, "flight": [156, 168], "impact": null, "tip": null,
+         "arrow_px": [[156, 12, 523], [158, 153, 815], [160, 290, 1054], [162, 370, 1204], [164, 431, 1316], [166, 471, 1400], [168, 500, 1468]],
+         "note": "only its shaft shows in 156, against the sky at the left edge inside the tracker's 60 px border; last seen in 168 at the top of the near bale, gone in 170. No sound heard"}
+      ]
+    }
+  ]
+}

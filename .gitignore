@@ -18,5 +18,20 @@ shots_*.json
 .DS_Store
 .build/
 .swiftpm/
-*.xcodeproj
 Package.resolved
+
+# The Xcode project is generated from ios/project.yml by XcodeGen, so it is
+# not tracked. Run `xcodegen generate` in ios/ after cloning.
+*.xcodeproj
+
+# Xcode build products and derived data
+build/
+DerivedData/
+
+# Firebase client config — download per ios/README.md, not tracked
+ios/Archerry/Resources/GoogleService-Info.plist
+
+# OpenCV for the arrow engine, built from source by
+# ios/ArrowEngine/scripts/build-opencv.sh
+ios/ArrowEngine/Vendor/
+ios/ArrowEngine/.opencv/
