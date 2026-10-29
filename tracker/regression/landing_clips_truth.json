@@ -1,0 +1,20 @@
+{
+  "notes": [
+    "One arrow per clip, filmed handheld at the backstop on 2026-09-08. Each file is 30 fps but carries 15 fps of picture: every other frame repeats the one before.",
+    "Frames are the tracker's frame numbers (1-based); seconds are (frame - 1) / 30, as in its report.",
+    "flight is the first and last frame the arrow is visible in the air; impact is the first frame it is in the backstop.",
+    "tip is the embedded tip in pixels of the 1080x1920 frame, read off frames shortly after the wobble, while the camera was still. The report's landing_px is in the impact frame's coordinates; the camera moves less than 2 px over that span in every clip.",
+    "All four arrows wobble after landing, and each impact shakes the backstop panels: their seams and the arrows already in them move for up to a second.",
+    "0908-2's arrow goes in behind the orange cone. Its fletching swings out on either side, but the tip is never visible; hidden_tip is a rough guess, not scored."
+  ],
+  "clips": [
+    {"clip": "0908-1.mp4", "flight": [198, 208], "impact": 210, "tip": [410, 914],
+     "note": "camera zooms in over frames 40-165 and is still from 160 to 270; insects cross the frame at 232-270"},
+    {"clip": "0908-2.mp4", "flight": [72, 80], "impact": 81, "tip": null, "hidden_tip": [550, 950],
+     "note": "shaft visible right of the cone in 82-86, fletching left of it in 88-95; insects cross the bottom at 184-198"},
+    {"clip": "0908-3.mp4", "flight": [98, 104], "impact": 106, "tip": [363, 1045],
+     "note": "lands nearly end-on beside the cone base; knocks an older purple-fletched arrow into a wobble"},
+    {"clip": "0908-4.mp4", "flight": [69, 75], "impact": 76, "tip": [375, 722],
+     "note": "streaks of 2,000-9,000 px^2 in flight; lands beside a panel seam that shakes; an older pink-fletched arrow wobbles below"}
+  ]
+}

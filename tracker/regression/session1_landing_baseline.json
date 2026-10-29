@@ -1,0 +1,24 @@
+{
+  "steady box scene": {
+    "elsewhere": 0,
+    "false": 1,
+    "missed": 0,
+    "on_arrow": 20,
+    "shaft": 3,
+    "tip": 17,
+    "trials": 20,
+    "unknown": 0,
+    "unknown_empty": 0
+  },
+  "whole clip, guide ring": {
+    "elsewhere": 0,
+    "false": 1,
+    "missed": 0,
+    "on_arrow": 22,
+    "shaft": 1,
+    "tip": 21,
+    "trials": 40,
+    "unknown": 18,
+    "unknown_empty": 18
+  }
+}

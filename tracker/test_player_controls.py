@@ -31,6 +31,11 @@ def write_clip(path):
     writer.release()
 
 
+def cache_for(source):
+    """The finder's candidate cache beside the clip, not in captures/."""
+    return str(Path(source).with_suffix(".npz"))
+
+
 def run(source, keys):
     """
     Play `source` with `keys` fed to waitKeyEx, one per loop pass.
@@ -54,7 +59,8 @@ def run(source, keys):
         waitKeyEx=lambda *a, **k: next(pressed, ord("q")),
     ), mock.patch.object(tracker, "compose", compose), \
             mock.patch("sys.argv", ["motion_tracker.py", "--source",
-                                    str(source), "--panel-w", "96"]), \
+                                    str(source), "--panel-w", "96",
+                                    "--candidates", cache_for(source)]), \
             contextlib.redirect_stdout(io.StringIO()):
         tracker.main()
     return [d["frame_idx"] for d in drawn]
@@ -133,7 +139,8 @@ class PlayerControls(unittest.TestCase):
             waitKeyEx=lambda *a, **k: next(pressed, ord("q")),
         ), mock.patch.object(tracker, "compose", compose), \
                 mock.patch("sys.argv", ["motion_tracker.py", "--source",
-                                        str(self.clip), "--panel-w", "96"]), \
+                                        str(self.clip), "--panel-w", "96",
+                                        "--candidates", cache_for(self.clip)]), \
                 contextlib.redirect_stdout(io.StringIO()):
             tracker.main()
         self.assertEqual(seen[-1], "AUTO-CONFIRM")

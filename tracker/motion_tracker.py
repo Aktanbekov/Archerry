@@ -68,10 +68,56 @@ DEFAULTS = {
 # resolution and source FPS in main().
 ACQUIRE_CONFIRM_FRAMES = 3
 ACQUIRE_MAX_HYPOTHESES = 24
+# Three blobs that line up mean very different things in a still frame and in
+# one where wind is shaking a hillside of scrub. In the quiet case a chain of
+# three is strong evidence; where hundreds of blobs are appearing every frame,
+# some trio of them lines up by luck alone, and that is what manufactures
+# confident-looking "flights" out of moving foliage. So the bar rises with the
+# clutter instead of staying fixed: a real arrow in wind is still visible for
+# many frames and can pay the higher price, while a coincidence rarely
+# survives being asked for a fourth and fifth point.
+ACQUIRE_CLUTTER_CANDIDATES = 20   # high-signal blobs before evidence must grow
+ACQUIRE_CLUTTER_RESIDUAL = 0.003  # fraction of frame differing from background
+ACQUIRE_CLUTTER_CONFIRM_FRAMES = 5
+# Tried and reverted: relaxing the acquisition speed floor in quiet frames.
+# session05's 2:19 shot flies nearly away from the camera at a distant
+# backstop and crawls at 13-17 px/frame, so no three consecutive observations
+# ever clear the 15 px/frame floor and the shot is never acquired, though the
+# arrow is plainly visible and lands in frame. Dropping the floor to 0.65x in
+# quiet frames does find it -- and costs seven real shots on session1, four of
+# them acquired in frames that were not quiet at all: the slow chains that now
+# confirm create tracks which never become shots but do change what the
+# tracker is doing when the genuine shot arrives. Raising the confirmation
+# length for slow chains did not recover them. Left as is: the floor is worth
+# one long-range miss per session until there is a way to admit a slow flight
+# without letting slow coincidences start tracks.
+ACQUIRE_SIGNAL_RATIO = 1.50
 REF_FPS = 60.0
 REF_MIN_SPEED = 15.0       # px/frame at REF_DIAG and REF_FPS
 MAX_TURN_DEG = 38.0
 IMPACT_HOLD_FRAMES = 3
+# How far one observation of a wobbling shaft may point from the others. An
+# embedded arrow swings through a few tens of degrees at most; a line further
+# off is something else that happened to cross the search window.
+WOBBLE_MAX_SWING_DEG = 35.0
+# Distinct lines kept from each frame of a wobble search, and the shortest
+# median shaft, as a fraction of search_px, a wobble may be confirmed from.
+WOBBLE_LINES_PER_FRAME = 6
+WOBBLE_MIN_LENGTH = 0.35
+# A wobble's pivot must move less than this fraction of what its free end does.
+WOBBLE_PIVOT_STILLNESS = 0.75
+# LandingWatch (below): its beam admits streaks up to this multiple of
+# max_area, a chain must have this many points before its stop is searched for
+# a landing, and at most this many searches run at once.
+LANDING_WATCH_AREA_FACTOR = 8
+LANDING_WATCH_MIN_OBSERVATIONS = 3
+LANDING_WATCH_MAX_SEARCHES = 2
+LANDING_WATCH_HISTORY = 6
+# Shake an impact may give the target face, as a fraction of search_px; see
+# impact_tolerance().
+IMPACT_SHIFT_TOLERANCE = 0.04
+# How long after a landing the shaking it causes can pass for a new flight.
+LANDING_SETTLE_S = 1.0
 BACKGROUND_ALPHA = 0.08
 DISTURBANCE_FRACTION = 0.075
 
@@ -406,6 +452,95 @@ def angle_difference(a, b):
     return abs((a - b + 90.0) % 180.0 - 90.0)
 
 
+def _signed_direction(a, b):
+    """Oriented direction a minus b, in degrees (-180..180)."""
+    return (float(a) - float(b) + 180.0) % 360.0 - 180.0
+
+
+def _direction_difference(a, b):
+    """Smallest oriented direction difference, in degrees (0..180)."""
+    return abs(_signed_direction(a, b))
+
+
+def _mean_direction(angles):
+    """Circular mean of oriented directions given in degrees."""
+    radians = np.radians(np.float64(angles))
+    return float(np.degrees(np.arctan2(np.sin(radians).mean(),
+                                       np.cos(radians).mean())))
+
+
+def _wobble_consensus(observations, params):
+    """The largest set of wobble lines that agree on one shaft and one pivot.
+
+    Each observation is (frame, pivot, free end, direction from pivot to free
+    end in degrees, length); a frame may contribute several. Every line is
+    tried as the shaft, and the one that the most frames agree with wins, one
+    line per frame. Returns (frames, pivots, free ends, directions, lengths,
+    mean direction) for at least four frames spanning five, or None.
+
+    The pivot may wander along the shaft, where Hough segments stop short of
+    a fading tip, but hardly across it: every swing of an embedded shaft
+    passes through the point where it entered the target.
+    """
+    if len(observations) < 4:
+        return None
+    frames = np.int32([item[0] for item in observations])
+    pivots = np.float32([item[1] for item in observations])
+    frees = np.float32([item[2] for item in observations])
+    angles = np.float32([item[3] for item in observations])
+    lengths = np.float32([item[4] for item in observations])
+    across_limit = max(12.0, 0.30 * float(params["search_px"]))
+
+    def agreeing(centre, centre_angle, length):
+        axis = np.float32([np.cos(np.radians(centre_angle)),
+                           np.sin(np.radians(centre_angle))])
+        normal = np.float32([-axis[1], axis[0]])
+        along = (pivots - centre) @ axis
+        across = (pivots - centre) @ normal
+        along_limit = max(across_limit, 0.25 * float(length))
+        chosen = {}
+        for i in range(len(observations)):
+            if (_direction_difference(angles[i], centre_angle) >
+                    WOBBLE_MAX_SWING_DEG or abs(across[i]) > across_limit or
+                    abs(along[i]) > along_limit):
+                continue
+            distance = abs(float(across[i])) + 0.5 * abs(float(along[i]))
+            if frames[i] not in chosen or distance < chosen[frames[i]][0]:
+                chosen[frames[i]] = (distance, i)
+        return sorted(i for _, i in chosen.values())
+
+    def spread(points):
+        return float(np.median(np.linalg.norm(
+            points - np.median(points, axis=0), axis=1)))
+
+    # Both ends of an end-on arrow can gather the same frames, and a stray
+    # line can tip the count either way. Mechanics decides: the embedded
+    # end stays where it is while the free end swings, so a set whose
+    # "free" ends are the still ones has them the wrong way round. Among
+    # sets the right way round, most frames win, then the stiller pivot.
+    best, best_key = [], None
+    for i in range(len(observations)):
+        members = agreeing(pivots[i], angles[i], lengths[i])
+        if len(members) < 2:
+            continue
+        pivot_spread = spread(pivots[members])
+        if pivot_spread > WOBBLE_PIVOT_STILLNESS * spread(frees[members]):
+            continue
+        key = (len(members), -pivot_spread)
+        if best_key is None or key > best_key:
+            best, best_key = members, key
+    for _ in range(2):
+        if len(best) < 4:
+            return None
+        best = agreeing(np.median(pivots[best], axis=0),
+                        _mean_direction(angles[best]),
+                        float(np.median(lengths[best])))
+    if len(best) < 4 or frames[best].max() - frames[best].min() < 5:
+        return None
+    return (frames[best], pivots[best], frees[best], angles[best],
+            lengths[best], _mean_direction(angles[best]))
+
+
 def is_duplicate_frame(previous, current, level=12, tolerance=8):
     """True when this frame carries no new image content at all.
 
@@ -537,15 +672,31 @@ class FramePatch:
         mask[y0:y1, x0:x1] = self.valid
         return mask
 
-    def residual(self, gray):
-        """Absolute current/reference difference, zero outside known support."""
+    def residual(self, gray, tolerance=0):
+        """Absolute current/reference difference, zero outside known support.
+
+        With a ``tolerance`` of t pixels, a pixel counts as changed only by
+        how far it lies outside the range of the reference within t pixels
+        of it. A target face that an impact has bent or shaken by a few
+        pixels then hardly differs from its old self, while an arrow that was
+        not there before differs as much as ever.
+        """
         if gray.shape != self.frame_shape:
             raise ValueError("reference and current frame dimensions must match")
         residual = np.zeros(self.frame_shape, dtype=np.uint8)
         if self.image.size:
             x0, y0, x1, y1 = self.bounds
-            difference = cv2.absdiff(gray[y0:y1, x0:x1].astype(np.float32),
-                                     self.image)
+            current = gray[y0:y1, x0:x1].astype(np.float32)
+            if tolerance > 0:
+                kernel = cv2.getStructuringElement(
+                    cv2.MORPH_RECT, (2 * int(tolerance) + 1,) * 2
+                )
+                difference = np.maximum(np.maximum(
+                    current - cv2.dilate(self.image, kernel),
+                    cv2.erode(self.image, kernel) - current,
+                ), 0.0)
+            else:
+                difference = cv2.absdiff(current, self.image)
             difference = cv2.convertScaleAbs(difference)
             difference[self.valid == 0] = 0
             residual[y0:y1, x0:x1] = difference
@@ -693,9 +844,9 @@ class TrajectoryAcquirer:
         return penalty
 
     @staticmethod
-    def _confirmed(tracklet, min_speed):
+    def _confirmed(tracklet, min_speed, min_observations=ACQUIRE_CONFIRM_FRAMES):
         obs = tracklet.observations
-        if len(obs) < 3:
+        if len(obs) < max(3, int(min_observations)):
             return False
         vx, vy = tracklet.velocity
         speed = float(np.hypot(vx, vy))
@@ -711,7 +862,8 @@ class TrajectoryAcquirer:
         linearity = singular[1] / max(singular[0], 1e-6) if len(singular) > 1 else 0.0
         return linearity < 0.35 and tracklet.score / (len(obs) - 1) < 5.0
 
-    def update(self, candidates, frame, min_speed, frame_shape):
+    def update(self, candidates, frame, min_speed, frame_shape,
+               min_observations=ACQUIRE_CONFIRM_FRAMES):
         diag = float(np.hypot(*frame_shape[:2]))
         max_speed = 12.0 * min_speed
         # Large contours and long edges get plenty of raw score; cap aspect so
@@ -724,7 +876,8 @@ class TrajectoryAcquirer:
             # the real acquisition filtering, so keep those lower-contrast
             # candidates in the beam instead of discarding the arrow before
             # trajectory confirmation has a chance to evaluate it.
-            if c.strength >= max(20.0, 1.50 * max(c.threshold, 1))
+            if c.strength >= max(20.0,
+                                 ACQUIRE_SIGNAL_RATIO * max(c.threshold, 1))
         ]
         ranked = sorted(
             high_signal,
@@ -771,7 +924,8 @@ class TrajectoryAcquirer:
                 break
         self.hypotheses = kept
 
-        confirmed = [h for h in extended if self._confirmed(h, min_speed)]
+        confirmed = [h for h in extended
+                     if self._confirmed(h, min_speed, min_observations)]
         if not confirmed:
             return None
         confirmed.sort(key=lambda h: (-len(h.observations), h.score))
@@ -835,7 +989,9 @@ class Track:
         # fraction of a second. It is not pixel-persistent, but one endpoint
         # (the impact point) is. Keep those short line observations separate
         # from flight history so oscillation cannot pull the Kalman track away.
-        self.impact_wobble_observations = deque(maxlen=12)
+        self.impact_wobble_observations = deque(
+            maxlen=12 * WOBBLE_LINES_PER_FRAME
+        )
         self.wobble_confirmed = False
         # Landing points proposed by the persistence search, kept so that a
         # one-frame coincidence cannot pass for an embedded arrow.
@@ -1032,8 +1188,19 @@ class Track:
             pred = tuple(map(float, points[-1] + max(0.0, t) * recent))
         return pred, velocity, rms
 
-    def measurement_is_flight(self, cand, frame_idx):
-        """Reject nearby background blobs that do not continue the trajectory."""
+    def measurement_is_flight(self, cand, frame_idx, reason=None):
+        """Reject nearby background blobs that do not continue the trajectory.
+
+        ``reason`` is an optional single-element list that receives the name of
+        the gate that rejected the candidate. Which gate said no is the whole
+        diagnosis when a visible arrow is dropped mid-flight, and it cannot be
+        recovered from the outside: the corridor is built from a fit over the
+        track's own history.
+        """
+        def veto(name):
+            if reason is not None:
+                reason[:] = [name]
+            return False
         dt = max(1, int(frame_idx) - self.last_frame)
         dx = (cand.cx - self.last_measurement[0]) / dt
         dy = (cand.cy - self.last_measurement[1]) / dt
@@ -1056,6 +1223,22 @@ class Track:
                           2.8 * fit_rms + base)
         cross_limit = max(base, 0.24 * expected_speed * dt,
                           2.0 * fit_rms + 0.5 * base)
+        # An arrow flying away from the camera decelerates in the image, and a
+        # quadratic fitted through that deceleration keeps extrapolating it:
+        # the forecast slows and bends harder than the arrow does. Simply
+        # continuing the last measured velocity is an equally defensible
+        # forecast, and the gap between the two is what the curvature model is
+        # actually asserting. Rejecting a candidate that sits between them
+        # says more about the fit than about the arrow, so the corridor is at
+        # least as wide as the disagreement. Where the two models agree this
+        # adds nothing, which is most of a flight.
+        mvx, mvy = self.measured_velocity
+        model_spread = float(np.hypot(
+            expected[0] - (self.last_measurement[0] + mvx * dt),
+            expected[1] - (self.last_measurement[1] + mvy * dt),
+        ))
+        along_limit += model_spread
+        cross_limit += model_spread
 
         # Some phone exports duplicate/interpolate frames.  On those frames a
         # strongly moving arrow can have a nearly stationary centroid and an
@@ -1084,25 +1267,26 @@ class Track:
         # while requiring its displacement to remain inside the independently
         # fitted path corridor below.
         if speed < max(1.5, 0.07 * self.peak_speed) and not slow_hold:
-            return False
+            return veto("too_slow")
         if speed > 2.4 * max(recent_speed, expected_speed,
                              self.peak_speed * 0.5):
-            return False
+            return veto("too_fast")
         if speed > 0.0 and expected_speed > 1.0:
             direction_error = abs((
                 np.degrees(np.arctan2(dy, dx)) -
                 np.degrees(np.arctan2(vy, vx)) + 180.0
             ) % 360.0 - 180.0)
             if direction_error > 45.0 and not slow_hold:
-                return False
+                return veto("direction")
         if along_error > along_limit or cross_error > cross_limit:
-            return False
+            return veto("along_corridor" if along_error > along_limit
+                        else "cross_corridor")
 
         if cand.aspect >= 1.35:
             direction_angle = float(np.degrees(np.arctan2(vy, vx)))
             if (angle_difference(cand.angle, direction_angle) > 82.0 and
                     not slow_hold):
-                return False
+                return veto("streak_angle")
         return True
 
     def begin_impact_search(self, frame_idx):
@@ -1136,11 +1320,11 @@ class Track:
                 aligned_previous, (x0, y0, x1 - x0, y1 - y0)
             ))
 
-    def impact_difference(self, gray, fallback, threshold):
+    def impact_difference(self, gray, fallback, threshold, tolerance=0):
         if not self.impact_references:
             return fallback, threshold
         reference = self.impact_references[0]
-        difference = reference.residual(gray)
+        difference = reference.residual(gray, tolerance)
         # Absolute differencing alone also highlights an arrow that existed in
         # the reference and has since left. A landed shaft introduces edges in
         # the current image; a disappeared shaft over a flat current patch does
@@ -1171,8 +1355,25 @@ class Track:
         return (float(np.mean(values >= threshold)),
                 float(np.percentile(values, 85)))
 
+    def impact_window(self, params):
+        """Where the wobble search looks: (expected pivot, radius, speed).
+
+        None when the track has no measured motion to extrapolate.
+        """
+        if not self.tip_history:
+            return None
+        origin = np.float32(self.tip_history[-1])
+        vx, vy = self.measured_velocity
+        speed = float(np.hypot(vx, vy))
+        if speed < 1.0:
+            return None
+        direction = np.float32([vx, vy]) / speed
+        expected = origin + 0.35 * speed * direction
+        radius = max(1.5 * float(params["search_px"]), 3.0 * speed)
+        return expected, radius, speed
+
     def observe_impact_wobble(self, pair_diff, impact_diff, threshold, params,
-                              frame_idx, debug=False):
+                              frame_idx, debug=False, gray=None):
         """Confirm an embedded arrow from a stable pivot and swinging shaft.
 
         A hard impact can rotate the shaft 40--90 degrees, so its post-impact
@@ -1185,14 +1386,10 @@ class Track:
         if pair_diff.shape != impact_diff.shape:
             return None
 
-        origin = np.float32(self.tip_history[-1])
-        vx, vy = self.measured_velocity
-        speed = float(np.hypot(vx, vy))
-        if speed < 1.0:
+        window = self.impact_window(params)
+        if window is None:
             return None
-        direction = np.float32([vx, vy]) / speed
-        expected = origin + 0.35 * speed * direction
-        radius = max(1.5 * float(params["search_px"]), 3.0 * speed)
+        expected, radius, speed = window
         h, w = pair_diff.shape[:2]
         x0 = max(0, int(np.floor(expected[0] - radius)))
         y0 = max(0, int(np.floor(expected[1] - radius)))
@@ -1219,6 +1416,13 @@ class Track:
         # 40-pixel Hough segment here made session05's clearly visible shaft
         # disappear between flight tracking and impact confirmation.
         min_length = max(16, int(round(0.24 * params["search_px"])))
+        import os as _os
+        if _os.environ.get("WOBBLE_DUMP") and str(frame_idx) in _os.environ["WOBBLE_DUMP"].split(","):
+            _d = _os.environ.get("WOBBLE_DIR", "/tmp")
+            cv2.imwrite(f"{_d}/wob_{frame_idx}_imp.png", np.clip(local.astype(np.float32) * 4, 0, 255).astype(np.uint8))
+            cv2.imwrite(f"{_d}/wob_{frame_idx}_bin.png", binary)
+            cv2.imwrite(f"{_d}/wob_{frame_idx}_pair.png", np.clip(pair_diff[y0:y1, x0:x1].astype(np.float32) * 4, 0, 255).astype(np.uint8))
+            print(f"dumped window x0={x0} y0={y0}")
         lines = cv2.HoughLinesP(
             binary, 1, np.pi / 360.0,
             threshold=max(8, int(round(0.18 * min_length))),
@@ -1226,12 +1430,6 @@ class Track:
             maxLineGap=max(6, int(round(0.14 * params["search_px"]))),
         )
 
-        previous_pivot = None
-        if self.impact_wobble_observations:
-            previous_pivot = np.median(
-                np.float32([item[1]
-                            for item in self.impact_wobble_observations]), axis=0
-            )
         candidates = []
         if lines is not None:
             pivot_limit = max(0.70 * params["search_px"], 1.15 * speed)
@@ -1242,37 +1440,66 @@ class Track:
                 length = float(np.linalg.norm(p2 - p1))
                 if length < min_length:
                     continue
-                if np.linalg.norm(p2 - expected) < np.linalg.norm(p1 - expected):
-                    pivot, free = p2, p1
-                else:
-                    pivot, free = p1, p2
-                pivot_error = float(np.linalg.norm(pivot - expected))
-                if pivot_error > pivot_limit:
-                    continue
                 pair_support, pair_strength = self._line_support(
-                    pair_diff, free, pivot, line_threshold
+                    pair_diff, p1, p2, line_threshold
                 )
                 impact_support, impact_strength = self._line_support(
-                    impact_diff, free, pivot, line_threshold
+                    impact_diff, p1, p2, line_threshold
                 )
                 if (min(pair_support, impact_support) < 0.38 or
                         min(pair_strength, impact_strength) < strength_limit):
                     continue
-                association = (float(np.linalg.norm(pivot - previous_pivot))
-                               if previous_pivot is not None else 0.0)
-                angle = float(np.degrees(np.arctan2(
-                    free[1] - pivot[1], free[0] - pivot[0]
-                )))
-                score = (pivot_error + 0.55 * association - 0.08 * length
-                         - 10.0 * min(pair_support, impact_support))
-                candidates.append((score, pivot, free, angle, length))
+                # Either end may be the embedded one. The nearer end to the
+                # extrapolated flight usually is, but an arrow seen nearly
+                # end-on lands with its fletching closer to that point than
+                # its tip (0908-3). Both are offered; the frames decide,
+                # since only the embedded end stays put (_wobble_consensus).
+                for pivot, free in ((p1, p2), (p2, p1)):
+                    pivot_error = float(np.linalg.norm(pivot - expected))
+                    if pivot_error > pivot_limit:
+                        continue
+                    # The pivot must be an end of the shaft. A backstop seam
+                    # that shakes with the impact is as long and as straight,
+                    # and lies just as close, but its segment stops only where
+                    # the threshold happened to break it: the change carries
+                    # straight on past that "pivot". Past an embedded tip
+                    # there is only target face.
+                    outward = (pivot - free) / max(length, 1e-6)
+                    beyond, _ = self._line_support(
+                        impact_diff, pivot + 4.0 * outward,
+                        pivot + max(10.0, 0.25 * length) * outward,
+                        line_threshold,
+                    )
+                    if beyond > 0.5:
+                        continue
+                    angle = float(np.degrees(np.arctan2(
+                        free[1] - pivot[1], free[0] - pivot[0]
+                    )))
+                    score = (pivot_error - 0.08 * length
+                             - 10.0 * min(pair_support, impact_support))
+                    candidates.append((score, pivot, free, angle, length))
+
+        # Keep a few distinct lines per frame rather than only the best. In
+        # the first frames after an impact the best-scoring line is as often
+        # a shaking backstop seam as the shaft; which of them is the arrow
+        # only shows across frames, as the one that keeps coming back about
+        # the same pivot (_wobble_consensus).
+        kept = []
+        for item in sorted(candidates, key=lambda x: x[0]):
+            if any(np.linalg.norm(item[1] - other[1]) < 6.0 and
+                   _direction_difference(item[3], other[3]) < 4.0
+                   for other in kept):
+                continue
+            kept.append(item)
+            if len(kept) >= WOBBLE_LINES_PER_FRAME:
+                break
 
         if debug:
             summary = [
                 (round(float(item[1][0])), round(float(item[1][1])),
                  round(float(item[3]), 1), round(float(item[4])),
                  round(float(item[0]), 1))
-                for item in sorted(candidates, key=lambda x: x[0])[:4]
+                for item in kept
             ]
             print(f"frame {frame_idx}: wobble expected="
                   f"({expected[0]:.1f},{expected[1]:.1f}) "
@@ -1280,53 +1507,161 @@ class Track:
                   f"lines={0 if lines is None else len(lines)} "
                   f"candidates={summary}")
 
-        if candidates:
-            _, pivot, free, angle, length = min(candidates, key=lambda x: x[0])
-            if (self.impact_wobble_observations and
-                    int(frame_idx) - self.impact_wobble_observations[-1][0] > 3):
-                self.impact_wobble_observations.clear()
+        if (self.impact_wobble_observations and
+                int(frame_idx) - self.impact_wobble_observations[-1][0] > 3):
+            self.impact_wobble_observations.clear()
+        for _, pivot, free, angle, length in kept:
             self.impact_wobble_observations.append(
                 (int(frame_idx), tuple(map(float, pivot)),
                  tuple(map(float, free)), angle, length)
             )
-        elif (self.impact_wobble_observations and
-              int(frame_idx) - self.impact_wobble_observations[-1][0] > 3):
-            self.impact_wobble_observations.clear()
 
         observations = list(self.impact_wobble_observations)
-        if len(observations) < 4 or observations[-1][0] - observations[0][0] < 5:
+        swing = _wobble_consensus(observations, params)
+        if swing is None:
             return None
-        pivots = np.float32([item[1] for item in observations])
-        frees = np.float32([item[2] for item in observations])
-        pivot_center = np.median(pivots, axis=0)
-        pivot_spread = float(np.max(
-            np.linalg.norm(pivots - pivot_center, axis=1)
-        ))
+        frames, pivots, frees, angles, lengths, centre_angle = swing
+        axis = np.float32([np.cos(np.radians(centre_angle)),
+                           np.sin(np.radians(centre_angle))])
         free_spread = float(np.max(
             np.linalg.norm(frees[:, None, :] - frees[None, :, :], axis=2)
         ))
-        angles = np.radians(np.float32([item[3] for item in observations]) * 2.0)
-        unwrapped = np.unwrap(angles) * 0.5
-        angle_span = float(np.degrees(unwrapped.max() - unwrapped.min()))
-        median_length = float(np.median([item[4] for item in observations]))
-        # Hough segments stop a little short when the shaft fades against the
-        # target. At 1080p that made the apparent endpoint wander about 20 px
-        # even though the physical pivot was fixed. This tolerance is still
-        # much smaller than the required free-end sweep below.
-        if (pivot_spread > max(12.0, 0.30 * params["search_px"]) or
-                # The visible shaft in session05 is about 0.8 of the search
-                # radius after resampling. Stable pivot and free-end motion are
-                # the actual impact evidence; tying length almost one-for-one
-                # to a search tuning knob rejected that valid observation.
-                median_length < 0.70 * params["search_px"] or
+        offsets = [_signed_direction(angle, centre_angle) for angle in angles]
+        angle_span = float(max(offsets) - min(offsets))
+        median_length = float(np.median(lengths))
+        if (# The visible shaft in session05 is about 0.8 of the search
+                # radius after resampling, and 0908-3's arrow, seen nearly
+                # end-on, about 0.4. A pivot that stays put through four
+                # frames while the shaft swings is the impact evidence; the
+                # length bar only keeps out specks.
+                median_length < WOBBLE_MIN_LENGTH * params["search_px"] or
                 free_spread < max(18.0, 0.12 * median_length) or
                 angle_span < 4.0):
             return None
         self.wobble_confirmed = True
-        # Later swings expose the embedded endpoint more clearly than the first
-        # blurred impact frame, so report the robust center of the latest three.
-        pivot = np.median(pivots[-3:], axis=0)
+        if debug:
+            print(f"frame {frame_idx}: wobble confirmed from "
+                  f"{[(round(float(p[0])), round(float(p[1])), round(float(a)), round(float(l))) for p, a, l in zip(pivots, angles, lengths)]}")
+        # Hough segments stop short of the tip whenever the shaft fades into
+        # the target, and never run past it, so the frames that reach
+        # furthest towards the tip measure it best. Take a robust quarter
+        # from that end along the shaft, and the median across it.
+        centre = np.median(pivots, axis=0)
+        normal = np.float32([-axis[1], axis[0]])
+        along = (pivots - centre) @ axis
+        across = (pivots - centre) @ normal
+        pivot = (centre + axis * float(np.percentile(along, 25)) +
+                 normal * float(np.median(across)))
+        if gray is not None:
+            # The shaft as it lies in this frame, if this frame saw it.
+            current = [i for i in range(len(frames))
+                       if frames[i] == int(frame_idx)]
+            direction = angles[current[0]] if current else centre_angle
+            pivot = self._trace_tip(gray, pivot, direction, median_length,
+                                    params)
         return tuple(map(float, pivot))
+
+    def _trace_tip(self, gray, pivot, direction, length, params):
+        """Follow the shaft past a pivot that Hough left short of the tip.
+
+        Hough segments end wherever the difference image breaks up, and near
+        the tip that is wherever the shaft passes over target face of its own
+        shade: in 0908-4 the last 50 px of shaft cross a dark panel and every
+        segment stopped at its edge. In the frame itself the shaft is still a
+        thin line darker (or lighter) than both of its sides. Find that line
+        beside the pivot -- the shaft may have swung a little since the
+        frames that placed the pivot -- then walk along it away from the free
+        end for as long as it keeps that contrast, and accept the walk only
+        where the prearrival view showed no such line, so a seam or a crack
+        in the target cannot lead it away.
+        """
+        theta = np.radians(direction)
+        out = -np.float32([np.cos(theta), np.sin(theta)])   # towards the tip
+        side = np.float32([-out[1], out[0]])
+        width = max(3.0, 0.05 * float(params["search_px"]))
+        h, w = gray.shape[:2]
+
+        def contrast(image, points):
+            """Mean of the two sides minus the line itself, per point."""
+            def sample(at):
+                at = np.float32(at).reshape(1, -1, 2)
+                return cv2.remap(image, at[..., 0], at[..., 1],
+                                 cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_REPLICATE
+                                 ).ravel().astype(np.float32)
+            points = np.float32(points)
+            return (0.5 * (sample(points + width * side) +
+                           sample(points - width * side)) -
+                    sample(points))
+
+        # Where is the line, and which way does it contrast?
+        reach = 0.8 * max(float(length), float(params["search_px"]))
+        spread = max(4.0, 0.12 * float(params["search_px"]))
+        offsets = np.arange(-spread, spread + 0.25, 0.5)
+        steps = np.arange(0.0, 6.5, 1.0)
+        grid = (pivot + steps[None, :, None] * out +
+                offsets[:, None, None] * side).reshape(-1, 2)
+        if not (0 <= grid[:, 0].min() and grid[:, 0].max() < w - 1 and
+                0 <= grid[:, 1].min() and grid[:, 1].max() < h - 1):
+            return pivot
+        found = np.median(contrast(gray, grid).reshape(len(offsets), -1),
+                          axis=1)
+        strongest = int(np.argmax(np.abs(found)))
+        polarity = 1.0 if found[strongest] >= 0 else -1.0
+        level = abs(float(found[strongest]))
+        if level < 8.0:
+            return pivot
+        lateral = float(offsets[strongest])
+
+        walked, recent, gap = [], [level], 0
+        for step in np.arange(1.0, reach, 1.0):
+            trial_offsets = lateral + np.arange(-1.5, 1.75, 0.5)
+            trial = pivot + out * step + trial_offsets[:, None] * side
+            if not (0 <= trial[:, 0].min() and trial[:, 0].max() < w - 1 and
+                    0 <= trial[:, 1].min() and trial[:, 1].max() < h - 1):
+                break
+            values = polarity * contrast(gray, trial)
+            best = int(np.argmax(values))
+            if values[best] >= max(6.0, 0.4 * float(np.median(recent[-10:]))):
+                lateral = float(trial_offsets[best])
+                walked.append(trial[best])
+                recent.append(float(values[best]))
+                gap = 0
+            else:
+                gap += 1
+                if gap > 3:
+                    break
+        if not walked:
+            return pivot
+        reference = self.impact_references[0] if self.impact_references else None
+        if reference is None or not reference.image.size:
+            return walked[-1]
+        # The walk ends where the line was already there before the arrow
+        # came: past 0908-3's tip it ran on along the foot of the backstop.
+        x0, y0, _, _ = reference.bounds
+        ih, iw = reference.image.shape
+        path = np.float32(walked)
+        local = path - np.float32([x0, y0])
+        inside = ((local[:, 0] >= width) & (local[:, 0] < iw - 1 - width) &
+                  (local[:, 1] >= width) & (local[:, 1] < ih - 1 - width))
+        if not inside.all():
+            return pivot
+        before = polarity * contrast(reference.image, local)
+        now = polarity * contrast(gray, path)
+        old = before >= 0.5 * now
+        import os as _os
+        if _os.environ.get("TRACE_DEBUG"):
+            print("trace from", np.round(pivot, 1), "dir", round(float(direction), 1), "level", round(level, 1), "lat0", lateral)
+            for _i in range(0, len(path), 3):
+                print("   ", np.round(path[_i], 1), "now", round(float(now[_i]), 1), "before", round(float(before[_i]), 1))
+        end, run = 0, 0
+        for i, was_there in enumerate(old):
+            run = run + 1 if was_there else 0
+            if run >= 3:
+                break
+            if not was_there:
+                end = i + 1
+        return walked[end - 1] if end else pivot
 
     def stable_landing(self, point, frame_idx, params):
         """Hold a proposed landing until the same point is found again.
@@ -1563,11 +1898,16 @@ class ShotResult:
         "shot_id", "start_frame", "last_visible_frame", "impact_frame",
         "confirmed_frame", "end_frame", "history", "landing",
         "report_landing", "confidence", "scene",
+        "path_px", "path_frames", "peak_speed", "acquisition",
+        "weak_acquisition", "found_by",
     )
 
     def __init__(self, shot_id, track, end_frame, frame_shape, persistent, scene,
-                 landing=None):
+                 landing=None, found_by="flight"):
         self.shot_id = int(shot_id)
+        # "flight" when the main tracker locked the flight; "landing" when
+        # LandingWatch found the arrow by where it landed.
+        self.found_by = str(found_by)
         self.start_frame = int(track.start_frame)
         self.last_visible_frame = int(track.last_frame)
         self.impact_frame = min(int(end_frame), self.last_visible_frame + 1)
@@ -1576,6 +1916,18 @@ class ShotResult:
         # impact frame instead of the later persistence timeout.
         self.end_frame = self.impact_frame
         self.history = list(track.history)
+        # The measured path, in the coordinate system of the impact frame:
+        # the live track is warped forward by apply_affine as the camera
+        # moves, so this is where those measurements land in the frame the
+        # landing is reported against. ``history`` keeps being warped after
+        # this point, as later scenes move the completed mark around; these
+        # two stop here, which is what lets a report be audited afterwards.
+        self.path_px = [(round(float(x), 1), round(float(y), 1))
+                        for x, y in track.history]
+        self.path_frames = [int(f) for f in track.frame_history]
+        self.peak_speed = float(track.peak_speed)
+        self.acquisition = dict(getattr(track, "acquisition", None) or {})
+        self.weak_acquisition = bool(track.weak_acquisition)
         h, w = frame_shape[:2]
         if landing is not None:
             landing = np.float32(landing)
@@ -1644,9 +1996,236 @@ class ShotResult:
             "landing_normalized": [round(self.report_landing[0] / w, 6),
                                    round(self.report_landing[1] / h, 6)],
             "confidence": self.confidence,
+            "found_by": self.found_by,
+            "weak_acquisition": self.weak_acquisition,
             "visible_points": len(self.history),
+            "peak_speed_px_per_frame": round(self.peak_speed, 2),
+            "acquisition": {
+                k: (round(v, 5) if isinstance(v, float) else v)
+                for k, v in self.acquisition.items()
+            },
+            "path_frames": self.path_frames,
+            "path_px": [[round(x / scale, 1), round(y / scale, 1)]
+                        for x, y in self.path_px],
             "scene": self.scene,
         }
+
+
+class LandingWatch:
+    """
+    Find arrows by where they land, alongside the flight acquirer.
+
+    The acquirer locks a flight only once three blobs of ordinary size line
+    up. An arrow passing close to the camera smears into a far larger streak
+    (0908-4's measure 2,000-9,000 px^2 at 1080p against a limit of 1,500),
+    and a clip with repeated frames shows a whole flight in three or four
+    images. Such an arrow is still unmistakable once it lands: a shaft appears
+    where the path was heading and swings about its embedded tip for half a
+    second or more.
+
+    The watch runs a second acquisition beam that also admits large streaks.
+    When one of its chains stops, it searches ahead of the chain for a landing,
+    with the same wobble and persistence tests a locked track uses. A chain
+    becomes a shot only when that landing is confirmed, and the watch never
+    starts, stops or steers the main tracker, so it can add a shot that the
+    flight acquirer missed but cannot take one away.
+    """
+
+    def __init__(self, params, min_speed, impact_wait, allow_frame_holds,
+                 max_recoveries, verbose=False):
+        self.verbose = bool(verbose)
+        self.params = params
+        self.min_speed = float(min_speed)
+        self.impact_wait = int(impact_wait)
+        self.allow_frame_holds = bool(allow_frame_holds)
+        self.max_recoveries = int(max_recoveries)
+        self.acquirer = TrajectoryAcquirer()
+        # Tracks in impact search, each started from a chain that stopped.
+        self.searches = []
+        # Recent processed frames, (frame, gray, transform into the current
+        # frame), so a search can compare against the view before arrival.
+        self.history = deque(maxlen=LANDING_WATCH_HISTORY)
+
+    def clear(self):
+        """Forget everything: a cut or a seek."""
+        self.acquirer.clear()
+        self.searches.clear()
+        self.history.clear()
+
+    def transform(self, matrix):
+        self.acquirer.transform(matrix)
+        for search in self.searches:
+            search.apply_affine(matrix)
+        step = np.eye(3, dtype=np.float64)
+        step[:2] = matrix
+        self.history = deque(
+            ((frame, gray, step @ to_current)
+             for frame, gray, to_current in self.history),
+            maxlen=self.history.maxlen,
+        )
+
+    def remember(self, frame_idx, gray):
+        self.history.append((int(frame_idx), gray, np.eye(3, dtype=np.float64)))
+
+    def observe(self, candidates, frame_idx, frame_shape, blocked=None):
+        """Extend the wide beam on an idle frame; search where chains stopped.
+
+        ``blocked(points, first_frame)`` may veto a chain, as main() does for
+        chains that begin in the shaking left by a landing.
+        """
+        before = list(self.acquirer.hypotheses)
+        # The wide beam only proposes; it never confirms a flight itself.
+        self.acquirer.update(candidates, frame_idx, self.min_speed,
+                             frame_shape, min_observations=1 << 30)
+        alive = {id(h) for h in self.acquirer.hypotheses}
+        extended = {id(h.observations[-2]) for h in self.acquirer.hypotheses
+                    if len(h.observations) >= 2 and
+                    h.observations[-1].frame == int(frame_idx)}
+        stopped = [
+            h.observations for h in before
+            if len(h.observations) >= LANDING_WATCH_MIN_OBSERVATIONS and
+            id(h) not in alive and id(h.observations[-1]) not in extended
+        ]
+        # Several chains can stop at once on the same last blob: keep the
+        # longest, which is what remains of the others too.
+        stopped.sort(key=len, reverse=True)
+        started = []
+        for observations in stopped:
+            last = observations[-1]
+            if any(np.hypot(last.cx - other.cx, last.cy - other.cy) < 3.0
+                   for other in started):
+                continue
+            points = [(o.cx, o.cy) for o in observations]
+            if blocked is not None and blocked(points, observations[0].frame):
+                continue
+            if self._start(observations, frame_idx):
+                started.append(last)
+
+    def owns(self, points):
+        """True when any point lies in the window of a running search.
+
+        A landing shakes everything near it -- the target face, the panel
+        seams, arrows already there -- and the wide beam readily strings
+        that shaking into chains of its own. A second search there would
+        only compete with the first for the same wobble.
+        """
+        for search in self.searches:
+            window = search.impact_window(self.params)
+            if window is None:
+                continue
+            expected, radius, _ = window
+            if any(np.hypot(x - expected[0], y - expected[1]) <= radius
+                   for x, y in points):
+                return True
+        return False
+
+    def _start(self, observations, frame_idx):
+        if self.owns([(o.cx, o.cy) for o in observations]):
+            return False
+        search = Track.from_observations(
+            observations, allow_frame_holds=self.allow_frame_holds,
+            max_recoveries=self.max_recoveries,
+        )
+        reference = self._reference(observations, search)
+        if reference is None:
+            return False
+        search.impact_references.append(reference)
+        search.begin_impact_search(frame_idx)
+        if self.verbose:
+            print(f"frame {frame_idx}: landing search from "
+                  f"{[(o.frame, round(o.cx), round(o.cy), round(o.area)) for o in observations]}")
+        if len(self.searches) >= LANDING_WATCH_MAX_SEARCHES:
+            # Give up the search with the least wobble seen so far, the
+            # oldest among equals.
+            self.searches.remove(min(
+                self.searches,
+                key=lambda other: len(other.impact_wobble_observations),
+            ))
+        self.searches.append(search)
+        return True
+
+    def _reference(self, observations, search):
+        """The landing region as it looked before the arrow came near it."""
+        # Two flight frames back the arrow was at least two of its own
+        # steps from where it lands; the frame of the last observation still
+        # shows it in the region, and its outline would read as a change.
+        wanted = observations[max(0, len(observations) - 3)].frame
+        older = [item for item in self.history if item[0] <= wanted]
+        if not older:
+            return None
+        _, gray, to_current = older[-1]
+        x, y = search.last_measurement
+        vx, vy = search.measured_velocity
+        radius = max(2.0 * float(self.params["search_px"]),
+                     4.0 * float(np.hypot(vx, vy)))
+        corners = np.float64([[x - radius, y - radius, 1.0],
+                              [x + radius, y - radius, 1.0],
+                              [x + radius, y + radius, 1.0],
+                              [x - radius, y + radius, 1.0]])
+        back = (np.linalg.inv(to_current) @ corners.T).T[:, :2]
+        lo, hi = back.min(axis=0), back.max(axis=0)
+        reference = FramePatch(gray, (lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]))
+        reference.apply_affine(to_current[:2])
+        return reference if reference.image.size else None
+
+    def step(self, frame_idx, gray, residual, pair_diff, adaptive, disturbed):
+        """Advance every landing search by one frame; return confirmed ones.
+
+        Each confirmation is (track, landing point).
+        """
+        found = []
+        for search in list(self.searches):
+            search.coast()
+            impact_diff, impact_threshold = search.impact_difference(
+                gray, residual, adaptive, impact_tolerance(self.params)
+            )
+            landing = None
+            if not disturbed:
+                search.add_impact_residual(impact_diff)
+                landing = search.observe_impact_wobble(
+                    pair_diff, impact_diff, impact_threshold, self.params,
+                    frame_idx, debug=self.verbose, gray=gray,
+                )
+                if landing is None and search.misses >= 5:
+                    landing = search.stable_landing(
+                        search.persistent_impact(impact_threshold, self.params,
+                                                 gray.shape),
+                        frame_idx, self.params,
+                    )
+            if landing is not None:
+                self.searches.remove(search)
+                found.append((search, landing))
+            elif frame_idx - search.last_frame >= self.impact_wait:
+                self.searches.remove(search)
+        return found
+
+
+def impact_tolerance(params):
+    """How far, in pixels, an impact may shake the target face.
+
+    An arrow hitting a backstop panel bends and shakes it. In 0908-4 the
+    panel's texture moved by a few pixels across a band a third of the
+    search window wide, and differed from its prearrival view almost as
+    strongly as the arrow did. See FramePatch.residual.
+    """
+    import os as _os
+    if "TOL" in _os.environ:
+        return int(_os.environ["TOL"])
+    return max(2, int(round(IMPACT_SHIFT_TOLERANCE * params["search_px"])))
+
+
+def already_reported(completed, track, landing, scene, fps, params):
+    """True when a reported shot already stands for this arrow."""
+    impact = track.last_frame + 1
+    for shot in completed:
+        if shot.scene != scene:
+            continue
+        if abs(shot.impact_frame - impact) > max(2, round(1.0 * fps)):
+            continue
+        if np.hypot(shot.landing[0] - landing[0], shot.landing[1] - landing[1]) \
+                <= 2.0 * float(params["search_px"]):
+            return True
+    return False
 
 
 def rank_candidates(candidates, track, params, pred):
@@ -1696,21 +2275,38 @@ def rank_candidates(candidates, track, params, pred):
     return [cand for _, cand in scored]
 
 
+def _flight_verdict(track, candidate, frame_idx):
+    """True, or the name of the gate that rejected the candidate."""
+    reason = []
+    if candidate_continues_flight(track, candidate, frame_idx, reason):
+        return True
+    return reason[0] if reason else False
+
+
 def pick_best(candidates, track, params, pred):
     """Backward-compatible single best-candidate helper."""
     ranked = rank_candidates(candidates, track, params, pred)
     return ranked[0] if ranked else None
 
 
-def candidate_continues_flight(track, candidate, frame_idx):
-    """Apply signal, dropout and physical gates for a locked track."""
-    if track.misses > 3:
+def candidate_continues_flight(track, candidate, frame_idx, reason=None):
+    """Apply signal, dropout and physical gates for a locked track.
+
+    ``reason`` is an optional single-element list naming the gate that said
+    no, for --verbose. See Track.measurement_is_flight.
+    """
+    def veto(name):
+        if reason is not None:
+            reason[:] = [name]
         return False
+
+    if track.misses > 3:
+        return veto("dropout_budget")
     if track.misses >= 2 and (
             getattr(candidate, "motion_strength", 0.0) <
             max(26.0, 1.8 * candidate.threshold) or
             getattr(candidate, "motion_fraction", 0.0) < 0.15):
-        return False
+        return veto("stale_motion")
     if track.misses and track.recovery_count >= track.max_recoveries:
         # Repeated compression dropouts are common as the arrow gets smaller.
         # A lifetime recovery quota discarded even a clearly visible arrow.
@@ -1726,7 +2322,7 @@ def candidate_continues_flight(track, candidate, frame_idx):
         )
         if not fresh_motion or error > max(4.0, 0.55 * np.hypot(*velocity)
                                           + 2.0 * rms):
-            return False
+            return veto("recovery_quota")
     ratio = 1.50 if track.misses else 1.38
     signal_floor = max(
         candidate.threshold + (8.0 if track.misses else 3.0),
@@ -1743,8 +2339,9 @@ def candidate_continues_flight(track, candidate, frame_idx):
     # like a plausible continuation after the real arrow has disappeared.
     static_signal = candidate.strength >= max(signal_floor,
                                                1.8 * candidate.threshold)
-    return ((static_signal or pairwise_motion) and
-            track.measurement_is_flight(candidate, frame_idx))
+    if not (static_signal or pairwise_motion):
+        return veto("signal_floor")
+    return track.measurement_is_flight(candidate, frame_idx, reason)
 
 
 # --------------------------------------------------------------------------
@@ -1802,28 +2399,7 @@ def draw_marks(img, track, cand, roi, locked, streak_line, sc,
     """
     th = max(2, int(round(3 * sc)))     # stroke that survives the downscale
 
-    for shot in completed:
-        if shot.scene != scene:
-            continue
-        if len(shot.history) > 1:
-            cv2.polylines(img, [np.int32(shot.history)], False,
-                          (150, 100, 50), max(1, th // 2), cv2.LINE_AA)
-        lx, ly = map(int, shot.landing)
-        radius = max(8, int(11 * sc))
-        colour = ((40, 40, 255) if shot.confidence == "persistent"
-                  else (0, 140, 255))
-        cv2.circle(img, (lx, ly), radius + max(2, th), (0, 0, 0), th)
-        cv2.circle(img, (lx, ly), radius, colour, th)
-        cv2.line(img, (lx - radius, ly), (lx + radius, ly), colour, th)
-        cv2.line(img, (lx, ly - radius), (lx, ly + radius), colour, th)
-        cv2.putText(img, f"LANDING {shot.shot_id}",
-                    (lx + radius + int(5 * sc), ly - radius),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, (0, 0, 0),
-                    max(3, int(5 * sc)), cv2.LINE_AA)
-        cv2.putText(img, f"LANDING {shot.shot_id}",
-                    (lx + radius + int(5 * sc), ly - radius),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, colour,
-                    max(1, int(1.7 * sc)), cv2.LINE_AA)
+    draw_landing_marks(img, completed, scene, sc, include_history=True)
 
     if roi is not None:
         x, y, w, h = roi
@@ -1849,6 +2425,7 @@ def draw_marks(img, track, cand, roi, locked, streak_line, sc,
             cv2.line(img, free, pivot, (0, 220, 255), th, cv2.LINE_AA)
             cv2.circle(img, pivot, max(5, int(6 * sc)),
                        (0, 220, 255), th, cv2.LINE_AA)
+
 
     if streak_line is not None:
         x1, y1, x2, y2 = streak_line
@@ -1880,6 +2457,95 @@ def draw_marks(img, track, cand, roi, locked, streak_line, sc,
         cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6 * sc,
                     colour, max(1, int(1.7 * sc)), cv2.LINE_AA)
     return img
+
+
+def draw_landing_marks(img, completed, scene, sc, include_history=False,
+                       compact=False):
+    """Draw completed impacts in the coordinate system of one scene."""
+    th = max(2, int(round(3 * sc)))
+    for shot in completed:
+        if shot.scene != scene:
+            continue
+        if include_history and len(shot.history) > 1:
+            cv2.polylines(img, [np.int32(shot.history)], False,
+                          (150, 100, 50), max(1, th // 2), cv2.LINE_AA)
+        lx, ly = map(int, shot.landing)
+        radius = max(8, int(11 * sc))
+        colour = ((40, 40, 255) if shot.confidence == "persistent"
+                  else (0, 140, 255))
+        if compact:
+            radius = max(11, int(16 * sc))
+            cv2.circle(img, (lx, ly), radius + 3, (0, 0, 0), -1,
+                       cv2.LINE_AA)
+            cv2.circle(img, (lx, ly), radius, colour, -1, cv2.LINE_AA)
+            number = str(shot.shot_id)
+            font_scale = max(0.42, 0.5 * sc)
+            size, _ = cv2.getTextSize(
+                number, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1,
+            )
+            cv2.putText(img, number,
+                        (lx - size[0] // 2, ly + size[1] // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, font_scale,
+                        (255, 255, 255), 1, cv2.LINE_AA)
+            continue
+        cv2.circle(img, (lx, ly), radius + max(2, th), (0, 0, 0), th)
+        cv2.circle(img, (lx, ly), radius, colour, th)
+        cv2.line(img, (lx - radius, ly), (lx + radius, ly), colour, th)
+        cv2.line(img, (lx, ly - radius), (lx, ly + radius), colour, th)
+        cv2.putText(img, f"LANDING {shot.shot_id}",
+                    (lx + radius + int(5 * sc), ly - radius),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, (0, 0, 0),
+                    max(3, int(5 * sc)), cv2.LINE_AA)
+        cv2.putText(img, f"LANDING {shot.shot_id}",
+                    (lx + radius + int(5 * sc), ly - radius),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55 * sc, colour,
+                    max(1, int(1.7 * sc)), cv2.LINE_AA)
+    return img
+
+
+def write_landing_video(path, scene_frames, completed, fps, hold_seconds=3.0):
+    """Make a short recap from the last frame of each scene with detected shots."""
+    if not scene_frames:
+        return False
+    scenes_with_shots = {shot.scene for shot in completed}
+    scenes = [scene for scene in sorted(scene_frames)
+              if scene in scenes_with_shots]
+    if not scenes:
+        scenes = [max(scene_frames)]
+
+    first = scene_frames[scenes[0]]
+    height, width = first.shape[:2]
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height),
+    )
+    if not writer.isOpened():
+        raise RuntimeError(f"could not create landing video: {path}")
+    frames_per_scene = max(1, int(round(fps * hold_seconds)))
+    sc = max(0.5, min(width, height) / 1080.0)
+    try:
+        for scene_index, scene in enumerate(scenes, 1):
+            image = scene_frames[scene].copy()
+            if image.shape[:2] != (height, width):
+                image = cv2.resize(image, (width, height))
+            count = sum(shot.scene == scene for shot in completed)
+            title = (f"ALL SHOT LANDINGS  {count} SHOTS" if count else
+                     "NO SHOTS DETECTED")
+            if len(scenes) > 1:
+                title += f"  |  SCENE {scene_index}/{len(scenes)}"
+            band_h = min(height, max(32, int(64 * sc)))
+            cv2.rectangle(image, (0, 0), (width, band_h), (8, 8, 8), -1)
+            cv2.putText(image, title, (max(8, int(18 * sc)),
+                                       min(height - 7, int(44 * sc))),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8 * sc,
+                        (255, 255, 255), max(1, int(2 * sc)), cv2.LINE_AA)
+            draw_landing_marks(image, completed, scene, sc, compact=True)
+            for _ in range(frames_per_scene):
+                writer.write(image)
+    finally:
+        writer.release()
+    return True
 
 
 class Slider:
@@ -2264,15 +2930,20 @@ def flight_frames_required(fps):
 
 def credible_flight(track, min_speed, required=7, landed=False):
     """Enough measured evidence to emit a shot instead of a false landing."""
+    return credible_flight_failure(track, min_speed, required, landed) is None
+
+
+def credible_flight_failure(track, min_speed, required=7, landed=False):
+    """Why a track is not a credible flight, or None when it is."""
     # Two independent kinds of evidence can carry a shot: a flight long enough
     # to be convincing on its own, or a confirmed landing -- a new object that
     # arrived along the trajectory and then stayed put. At low frame rates the
     # landing is usually the only one of the two that is available at all.
     if track is None:
-        return False
+        return "no_track"
     confirmed_landing = bool(landed or track.wobble_confirmed)
     if len(track.history) < 3:
-        return False
+        return "too_few_points"
     # Unconfirmed shots must show a flight of real duration. Duration is
     # measured on the source clock rather than in detections, because footage
     # with repeated frames can only ever offer half as many of the latter.
@@ -2284,11 +2955,170 @@ def credible_flight(track, min_speed, required=7, landed=False):
         # threw away arrows that went on to trace an unmistakable path.
         needed = int(required) + (3 if track.weak_acquisition else 0)
         if span < max(3, needed):
-            return False
+            return "short_unlanded_flight"
     first, last = track.history[0], track.history[-1]
     elapsed = max(1, track.frame_history[-1] - track.frame_history[0])
     net_speed = np.hypot(last[0] - first[0], last[1] - first[1]) / elapsed
-    return track.peak_speed >= min_speed and net_speed >= 0.35 * min_speed
+    if track.peak_speed < min_speed:
+        return "slow_peak"
+    if net_speed < 0.35 * min_speed:
+        return "slow_net"
+    return None
+
+
+# --------------------------------------------------------------------------
+# Trajectory acquisition (--acquire trajectory)
+# --------------------------------------------------------------------------
+def cached_candidate(cache, index):
+    """A Candidate rebuilt from one row of a candidate cache's blobs."""
+    blobs = cache.blobs
+    cand = object.__new__(Candidate)
+    cand.cx, cand.cy = float(blobs["cx"][index]), float(blobs["cy"][index])
+    cand.area = float(blobs["area"][index])
+    cand.box = tuple(int(blobs[k][index]) for k in ("bx", "by", "bw", "bh"))
+    cand.length = float(blobs["length"][index])
+    cand.aspect = cand.length / max(float(blobs["width"][index]), 1e-6)
+    cand.angle = float(blobs["angle"][index])
+    cand.p1 = (float(blobs["x1"][index]), float(blobs["y1"][index]))
+    cand.p2 = (float(blobs["x2"][index]), float(blobs["y2"][index]))
+    cand.strength = float(blobs["mean"][index])
+    row = cache.row(int(blobs["frame"][index]))
+    cand.threshold = int(cache.frames["adaptive"][row])
+    cand.motion_strength = float(blobs["motion_strength"][index])
+    cand.motion_fraction = float(blobs["motion_fraction"][index])
+    return cand
+
+
+def finder_flights(source, candidates_path=None, sounds_path=None):
+    """The trajectory finder's flights for a clip, as (frame, Candidate) lists.
+
+    The finder (tracker/trajectory_finder.py) reads the clip's candidate cache,
+    built here first if it does not exist yet, and the release times the app's
+    sound detector heard, when a sounds file is there.
+    """
+    import candidates as candidate_cache
+    import trajectory_finder
+
+    source = Path(source)
+    captures = Path(__file__).resolve().parent.parent / "captures"
+    cache_path = Path(candidates_path or captures / f"{source.stem}_candidates.npz")
+
+    def other_clip(cache):
+        # The default cache is named by the clip's stem alone, so another clip
+        # with the same name (a second phone's IMG_0001.MOV) must not reuse
+        # it. Caches from before source_bytes was recorded go by name.
+        size = source.stat().st_size
+        return (Path(cache.meta["source"]).name != source.name
+                or cache.meta.get("source_bytes", size) != size)
+
+    cache = candidate_cache.load(cache_path) if cache_path.is_file() else None
+    if cache is not None and other_clip(cache):
+        if candidates_path:
+            raise SystemExit(f"{cache_path} is a cache of "
+                             f"{cache.meta['source']}, not {source}")
+        print(f"{cache_path} is a cache of another clip named "
+              f"{source.name}; rebuilding it", flush=True)
+        cache = None
+    if cache is None:
+        print(f"building candidate cache {cache_path}", flush=True)
+        candidate_cache.save(cache_path, *candidate_cache.build(source))
+        cache = candidate_cache.load(cache_path)
+    sounds = trajectory_finder.load_sounds(
+        sounds_path or captures / f"{source.stem}_sounds.json")
+    flights = []
+    for shot in trajectory_finder.find(cache, trajectory_finder.PARAMS, sounds):
+        points = [(frame, cached_candidate(cache, index))
+                  for frame, index in zip(shot["path_frames"], shot["blob_index"])]
+        seed = min(2, len(points) - 1)
+        flights.append({"points": points, "seed_frame": points[seed][0],
+                        "seed": seed + 1, "score": shot["score"],
+                        "heard": shot["heard"]})
+    flights.sort(key=lambda flight: flight["seed_frame"])
+    return flights
+
+
+# --------------------------------------------------------------------------
+# Audit (--audit): logging only, never consulted by the tracker
+# --------------------------------------------------------------------------
+AUDIT_MAX_BLOBS = 150
+
+
+def audit_ranges(text):
+    """Parse "a-b,c-d" frame ranges; None means every frame."""
+    if not text:
+        return None
+    ranges = []
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        ranges.append((int(first), int(last or first)))
+    return ranges
+
+
+def audit_track(track):
+    if track is None:
+        return None
+    return {
+        "start": track.start_frame,
+        "n": len(track.history),
+        "last_frame": track.last_frame,
+        "misses": track.misses,
+        "impact": bool(track.impact_search),
+        "weak": bool(track.weak_acquisition),
+        "path": [[f, round(float(x), 1), round(float(y), 1)]
+                 for f, (x, y) in zip(track.frame_history, track.history)],
+    }
+
+
+def audit_blobs(residual, pair_diff, adaptive, params, acquire_candidates,
+                search_roi, valid_bounds):
+    """Every blob in this frame's residual, with the acquisition gates it fails.
+
+    The tracker's own lists hold only what survived; this re-runs the same
+    thresholding with the shape gates opened, so a miss can be traced to the
+    gate that removed the arrow. Gates are judged against the idle
+    acquisition parameters.
+    """
+    open_params = dict(params)
+    open_params.update(thresh=adaptive, min_area=0, max_area=1e12,
+                       min_aspect=0, max_aspect=1e12)
+    blobs, _ = find_candidates(residual, open_params)
+    high = [c for c in acquire_candidates
+            if c.strength >= max(20.0, ACQUIRE_SIGNAL_RATIO * max(c.threshold, 1))]
+    ranked = sorted(high, key=lambda c: c.strength * np.sqrt(max(c.area, 1.0)) *
+                    min(c.aspect, 6.0), reverse=True)[:20]
+    signal_floor = max(20.0, ACQUIRE_SIGNAL_RATIO * max(adaptive, 1))
+    out = []
+    for blob in sorted(blobs, key=lambda c: -c.strength)[:AUDIT_MAX_BLOBS]:
+        gates = []
+        if blob.area < params["min_area"]:
+            gates.append("area_small")
+        if blob.area > params["max_area"]:
+            gates.append("area_large")
+        if blob.aspect < params["min_aspect"] / 10.0:
+            gates.append("aspect_low")
+        if blob.aspect > params["max_aspect"] / 10.0:
+            gates.append("aspect_high")
+        if blob.strength < signal_floor:
+            gates.append("signal")
+        if search_roi is not None:
+            rx, ry, rw, rh = search_roi
+            if not (rx <= blob.cx < rx + rw and ry <= blob.cy < ry + rh):
+                gates.append("roi")
+        if not gates and not any(abs(c.cx - blob.cx) < 0.5 and
+                                 abs(c.cy - blob.cy) < 0.5 for c in ranked):
+            gates.append("top20")
+        out.append([round(blob.cx, 1), round(blob.cy, 1), round(blob.area, 1),
+                    round(blob.aspect, 2), round(blob.angle, 1),
+                    round(blob.length, 1), round(blob.strength, 1), gates])
+    pair_threshold = max(8, adaptive_diff_threshold(pair_diff, valid_bounds,
+                                                    params["thresh"]))
+    motion_params = dict(open_params, thresh=pair_threshold, min_area=2)
+    motion, _ = find_candidates(cv2.min(residual, pair_diff), motion_params)
+    motion_out = [[round(m.cx, 1), round(m.cy, 1), round(m.area, 1),
+                   round(m.aspect, 2), round(m.angle, 1), round(m.length, 1),
+                   round(m.strength, 1)]
+                  for m in sorted(motion, key=lambda c: -c.strength)[:AUDIT_MAX_BLOBS]]
+    return out, len(blobs), motion_out, len(motion)
 
 
 # --------------------------------------------------------------------------
@@ -2380,18 +3210,75 @@ def main():
                     help="process without opening a window and print JSON results")
     ap.add_argument("--output", default=None,
                     help="optional annotated video path (uses working resolution)")
+    ap.add_argument("--landings-output", default=None,
+                    help="MP4 path for the final all-landings recap; in the "
+                         "player, defaults to outdir/<source>_landings.mp4")
     ap.add_argument("--report", default=None,
                     help="optional JSON report path")
     ap.add_argument("--max-frames", type=int, default=0,
                     help="stop after this many frames (0 processes the full source)")
     ap.add_argument("--verbose", action="store_true",
                     help="print per-frame tracking diagnostics")
+    ap.add_argument("--trace", default=None,
+                    help="write one JSON line of tracker state per frame, for "
+                         "comparing with the phone's port (tracker/port_parity.py)")
+    ap.add_argument("--audit", default=None,
+                    help="write JSON lines explaining acquisition: every blob "
+                         "with the gates it fails, the beam, and why tracks "
+                         "ended without a shot (tracker/failure_audit.py)")
+    ap.add_argument("--audit-frames", default=None,
+                    help="with --audit: per-frame records only in these frame "
+                         "ranges, e.g. 100-190,400-460 (events are always "
+                         "logged)")
+    ap.add_argument("--acquire", choices=("beam", "trajectory"), default=None,
+                    help="how flights are found: the trajectory finder over "
+                         "the clip's candidate cache (tracker/"
+                         "trajectory_finder.py), whose flights seed tracks for "
+                         "the landing search, or the frame-by-frame beam the "
+                         "phone's engine runs. Default: trajectory for a video "
+                         "file at --scale 1 --stride 1, beam otherwise (a "
+                         "camera, or a scaled or strided run)")
+    ap.add_argument("--candidates", default=None,
+                    help="with --acquire trajectory: the candidate cache "
+                         "(default captures/<clip>_candidates.npz, built if "
+                         "missing)")
+    ap.add_argument("--sounds", default=None,
+                    help="with --acquire trajectory: release times heard "
+                         "(default captures/<clip>_sounds.json if present)")
+    ap.add_argument("--stride", type=int, default=1,
+                    help="analyse every Nth frame, at fps/N: a 60fps phone "
+                         "recording with --stride 2 is analysed as the phone "
+                         "analyses it live")
     args = ap.parse_args()
 
     if args.scale <= 0:
         raise SystemExit("--scale must be greater than zero")
+    if args.stride < 1:
+        raise SystemExit("--stride must be at least 1")
     src = int(args.source) if args.source.isdigit() else args.source
     is_file = not isinstance(src, int)
+    # The finder needs the whole clip's candidate cache, built at full
+    # resolution from every frame; a camera or a scaled or strided run gets
+    # the beam unless the finder was asked for, which is then an error.
+    finder_fits = is_file and args.scale == 1.0 and args.stride == 1
+    if args.acquire is None:
+        args.acquire = "trajectory" if finder_fits else "beam"
+        print(f"acquisition: {args.acquire}", flush=True)
+    elif args.acquire == "trajectory" and not finder_fits:
+        raise SystemExit("--acquire trajectory needs a video file at --scale 1 "
+                         "and --stride 1: the candidate cache is built from "
+                         "every frame of the whole clip at full resolution")
+    if args.landings_output:
+        landings_path = Path(args.landings_output)
+    elif is_file and not args.headless:
+        landings_path = Path(args.outdir) / f"{Path(args.source).stem}_landings.mp4"
+    else:
+        landings_path = None
+    if landings_path is not None:
+        if is_file and landings_path.resolve() == Path(src).resolve():
+            raise SystemExit("landing video path cannot overwrite the source")
+        if args.output and landings_path.resolve() == Path(args.output).resolve():
+            raise SystemExit("--output and --landings-output need different paths")
     cap = cv2.VideoCapture(src)
     if not cap.isOpened():
         raise SystemExit(f"could not open source: {args.source}")
@@ -2412,6 +3299,10 @@ def main():
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if is_file else 0
     if total_frames < 1:
         total_frames = 0          # unknown length: seek without a hard stop
+    # Every frame-count constant below is derived from src_fps, so a strided
+    # run is simply a run on a slower source.
+    src_fps /= args.stride
+    total_frames //= args.stride
 
     base_gray = cv2.cvtColor(probe, cv2.COLOR_BGR2GRAY)
     cx0, cy0, cx1, cy1 = content_bounds(base_gray)
@@ -2497,12 +3388,80 @@ def main():
         if not writer.isOpened():
             raise SystemExit(f"could not create output video: {args.output}")
 
+    trace_file = None
+    if args.trace:
+        trace_path = Path(args.trace)
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_file = trace_path.open("w")
+
+    def trace(record):
+        if trace_file is not None:
+            trace_file.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    audit_file = None
+    if args.audit:
+        audit_path = Path(args.audit)
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_file = audit_path.open("w")
+    audit_windows = audit_ranges(args.audit_frames)
+
+    def audit(record):
+        if audit_file is not None:
+            audit_file.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    def audit_frame(frame):
+        return audit_file is not None and (
+            audit_windows is None or
+            any(first <= frame <= last for first, last in audit_windows))
+
+    # With --acquire trajectory the finder has already found the flights over
+    # the whole clip; each one seeds a track at its third point, and its later
+    # points are fed to that track as measurements. The stabiliser's recent
+    # matrices bring the earlier points into the seeding frame. A seek or a
+    # restart re-queues the flights from its target on.
+    all_flights = []
+    if args.acquire == "trajectory":
+        all_flights = finder_flights(args.source, args.candidates, args.sounds)
+        print(f"trajectory finder: {len(all_flights)} flights", flush=True)
+    pending_flights = list(all_flights)
+    recent_matrices = deque(maxlen=120)
+
+    def track_state(t):
+        if t is None:
+            return None
+        return {
+            "misses": t.misses,
+            "last": [round(float(v), 3) for v in t.last_measurement],
+            "last_frame": t.last_frame,
+            "n": len(t.history),
+            "peak": round(float(t.peak_speed), 3),
+            "impact": bool(t.impact_search),
+            "wobble": len(t.impact_wobble_observations),
+            "hits": len(t.landing_hits),
+            "weak": bool(t.weak_acquisition),
+        }
+
     stabiliser = Stabiliser(max_corners=300)
     acquirer = TrajectoryAcquirer()
+    # A freshly embedded arrow keeps swinging for up to a second before it is
+    # still enough to read as a persistent object. Closing the search a quarter
+    # of a second after the last flight frame gave up while the shaft was
+    # still moving, so the landing was reported as an extrapolation -- or,
+    # when the flight was short, not reported at all.
+    impact_wait = max(8, int(round(1.2 * src_fps)))
+    landing_watch = LandingWatch(
+        params, min_flight_speed, impact_wait,
+        allow_frame_holds=src_fps >= 45.0,
+        max_recoveries=6 if src_fps >= 45.0 else 4 if args.scale < 0.75 else 1,
+        verbose=args.verbose,
+    )
     prev_gray = None
     background = None
     track = None
     completed = []
+    scene_frames = {}
+    landings_video = None
+    landings_saved = False
     scene = 0
     locked = False
     manual_mode = roi is not None
@@ -2519,7 +3478,41 @@ def main():
     line = None
     view = None
     full_mask = np.zeros(probe.shape[:2], np.uint8)
+    last_frame = None
     t0 = time.time()
+
+    def save_landing_video():
+        nonlocal landings_video, landings_saved
+        if landings_path is None or landings_saved:
+            return
+        if scene not in scene_frames and last_frame is not None:
+            scene_frames[scene] = last_frame.copy()
+        if write_landing_video(landings_path, scene_frames, completed, src_fps):
+            landings_video = str(landings_path)
+            print(f"saved landing video {landings_path} ({len(completed)} shots)")
+        landings_saved = True
+
+    def after_landing(points, first_frame):
+        """True when a path begins in the shaking a recent landing left.
+
+        A landing sets the target face, its seams and the arrows already in
+        it swinging for up to a second, and that motion strings together
+        into flights of its own: 0908-2's seam right of the cone and
+        0908-3's seam beside the landed arrow each became a "shot" within
+        half a second of the real one. A real next arrow comes from the
+        archer, seconds later.
+        """
+        settle = max(1, int(round(LANDING_SETTLE_S * src_fps)))
+        reach = 2.0 * float(params["search_px"])
+        for shot in completed:
+            if shot.scene != scene or shot.confidence != "persistent":
+                continue
+            if not 0 <= first_frame - shot.impact_frame <= settle:
+                continue
+            if any(np.hypot(x - shot.landing[0], y - shot.landing[1]) <= reach
+                   for x, y in points):
+                return True
+        return False
 
     def render():
         """
@@ -2570,20 +3563,26 @@ def main():
         """
         nonlocal frame_idx, prev_gray, background, track, locked
         nonlocal scene, cooldown, ended, step, acquisition_ready_frame
+        nonlocal landings_saved
         target = int(round(frame_idx + delta_seconds * src_fps))
         if total_frames:
             target = min(target, total_frames)
         target = max(1, target)
         # frame_idx is 1-based; POS_FRAMES is 0-based and points at the frame
         # the next read() returns.
-        if not cap.set(cv2.CAP_PROP_POS_FRAMES, target - 1):
+        if not cap.set(cv2.CAP_PROP_POS_FRAMES, (target - 1) * args.stride):
             print("seek failed: this source does not support it")
             return
         frame_idx = target - 1
         prev_gray = background = track = None
         locked = False
         acquirer.clear()
+        landing_watch.clear()
+        pending_flights[:] = [flight for flight in all_flights
+                              if flight["seed_frame"] > frame_idx]
+        recent_matrices.clear()
         scene += 1
+        landings_saved = False
         cooldown = 0
         acquisition_ready_frame = frame_idx + max(5, int(round(0.15 * src_fps)))
         ended = False
@@ -2612,15 +3611,30 @@ def main():
         if (not paused or step) and not ended:
             step = False
             ok, frame = cap.read()
+            if ok:
+                for _ in range(args.stride - 1):
+                    cap.grab()
             if not ok:
-                if track is not None and credible_flight(
-                        track, min_flight_speed, required_flight):
+                if track is not None:
+                    audit({"event": "video_end", "frame": frame_idx,
+                           "failure": credible_flight_failure(
+                               track, min_flight_speed, required_flight),
+                           "track": audit_track(track)})
+                finder_track = getattr(track, "from_finder", False)
+                if track is not None and (finder_track or credible_flight(
+                        track, min_flight_speed, required_flight)) and \
+                        not after_landing(track.history, track.start_frame):
                     shot = ShotResult(len(completed) + 1, track, frame_idx,
-                                      probe.shape, False, scene)
+                                      probe.shape, False, scene,
+                                      found_by=("trajectory" if finder_track
+                                                else "flight"))
                     completed.append(shot)
                     print(f"shot {shot.shot_id}: estimated landing "
                           f"({shot.landing[0]:.1f}, {shot.landing[1]:.1f})")
+                    if last_frame is not None:
+                        scene_frames[scene] = last_frame
                 track = None
+                save_landing_video()
                 if args.headless or not is_file:
                     break
                 ended, paused = True, True
@@ -2629,6 +3643,7 @@ def main():
                 if args.scale != 1.0:
                     frame = cv2.resize(frame, None, fx=args.scale, fy=args.scale,
                                        interpolation=cv2.INTER_AREA)
+                last_frame = frame
                 frame_idx += 1
                 frame_start = time.time()
                 if rail is not None:
@@ -2646,21 +3661,26 @@ def main():
                     residual = np.zeros_like(gray)
                     best, line = None, None
                     full_mask = np.zeros_like(gray)
+                    landing_watch.remember(frame_idx, gray)
+                    trace({"frame": frame_idx, "first": True})
                 elif is_duplicate_frame(prev_gray, gray):
                     # Advance the clock, not the tracker: nothing in this
                     # image is new, so there is nothing to detect, nothing to
                     # miss, and no reason to age the background towards it.
                     duplicates += 1
                     best, line = None, None
+                    trace({"frame": frame_idx, "dup": True})
                 else:
                     matrix, quality = None, None
                     if not args.no_stabilise:
                         matrix, quality = stabiliser.estimate(prev_gray, gray)
+                    recent_matrices.append((frame_idx, matrix))
 
                     if matrix is not None:
                         aligned = stabiliser.warp(prev_gray, matrix, gray.shape)
                         background = stabiliser.warp(background, matrix, gray.shape)
                         acquirer.transform(matrix)
+                        landing_watch.transform(matrix)
                         if track is not None:
                             track.apply_affine(matrix)
                         for shot in completed:
@@ -2695,9 +3715,29 @@ def main():
                         # A trajectory cannot cross a shot cut or an
                         # unmodelled camera jump.  Abstain instead of drawing a
                         # confident-looking path in the new coordinate system.
+                        if track is not None:
+                            audit({"event": "cut_kill", "frame": frame_idx,
+                                   "track": audit_track(track)})
+                            # A finder flight was judged whole within its own
+                            # scene; the cut only ends its landing wait. Its
+                            # path stops here, so nothing crosses the cut.
+                            if getattr(track, "from_finder", False) and \
+                                    not after_landing(track.history,
+                                                      track.start_frame):
+                                shot = ShotResult(
+                                    len(completed) + 1, track, frame_idx,
+                                    gray.shape, False, scene,
+                                    found_by="trajectory",
+                                )
+                                completed.append(shot)
+                                print(f"shot {shot.shot_id}: estimated landing "
+                                      f"({shot.landing[0]:.1f}, "
+                                      f"{shot.landing[1]:.1f}), cut before "
+                                      f"it landed")
                         track = None
                         locked = False
                         acquirer.clear()
+                        landing_watch.clear()
                         background = gray.astype(np.float32)
                         valid_bounds = valid_bounds_for(gray)
                         scene += 1
@@ -2732,6 +3772,7 @@ def main():
                         search_roi = _intersect_rois(roi, dynamic_roi)
 
                     candidates = []
+                    wide_candidates = []
                     mask = np.zeros((1, 1), np.uint8)
                     if not disturbed:
                         detect = dict(params)
@@ -2748,10 +3789,25 @@ def main():
                                 2, int(params["min_area"] * TRACK_AREA_RELAX))
                             detect["min_aspect"] = min(params["min_aspect"],
                                                        TRACK_ASPECT_RELAX)
-                        candidates, mask = find_candidates(
-                            residual, detect, search_roi
-                        )
-                        for candidate in candidates:
+                        if track is None:
+                            # One pass serves both beams: LandingWatch's also
+                            # takes streaks too large for the flight
+                            # acquirer, which sees exactly the list it always
+                            # did.
+                            wide = dict(detect)
+                            wide["max_area"] = (LANDING_WATCH_AREA_FACTOR *
+                                                detect["max_area"])
+                            wide_candidates, mask = find_candidates(
+                                residual, wide, search_roi
+                            )
+                            candidates = [c for c in wide_candidates
+                                          if c.area <= detect["max_area"]]
+                        else:
+                            candidates, mask = find_candidates(
+                                residual, detect, search_roi
+                            )
+                            wide_candidates = candidates
+                        for candidate in wide_candidates:
                             bx, by, bw, bh = candidate.box
                             motion_patch = pair_diff[
                                 max(0, by):min(pair_diff.shape[0], by + bh),
@@ -2775,13 +3831,60 @@ def main():
                             ))
 
                     raw_candidates = list(candidates)
+                    # How noisy is this frame? Both numbers say "how much of
+                    # the picture is moving that is not an arrow": the blob
+                    # count is what the acquisition beam actually has to choose
+                    # between, and the residual fraction catches a stale
+                    # background -- a camera move -- which lights up texture
+                    # everywhere without producing countable blobs.
+                    high_signal_count = sum(
+                        1 for candidate in raw_candidates
+                        if candidate.strength >= max(
+                            20.0, 1.50 * max(candidate.threshold, 1))
+                    )
+                    residual_view = residual[vy0:vy1, vx0:vx1]
+                    residual_fraction = (
+                        float(np.mean(residual_view > max(22, adaptive)))
+                        if residual_view.size else 1.0
+                    )
+                    cluttered = (
+                        high_signal_count > ACQUIRE_CLUTTER_CANDIDATES or
+                        residual_fraction > ACQUIRE_CLUTTER_RESIDUAL
+                    )
+                    # Reported, not acted on. A pan is not a hard cut, so the
+                    # stabiliser follows it and every other signal stays quiet
+                    # while the path it hands back is the world moving. Vetoing
+                    # acquisition on it was tried and cost two real shots for
+                    # every false one it removed: arrows do get shot from a
+                    # drifting hand. It stays in the report because it is what
+                    # identifies that failure when it happens.
+                    camera_shift = (
+                        0.0 if matrix is None
+                        else float(np.hypot(matrix[0, 2], matrix[1, 2]))
+                    )
                     ranked = rank_candidates(candidates, track, params, pred)
                     best = ranked[0] if track is None and ranked else None
+                    if audit_frame(frame_idx):
+                        audit_state = (
+                            "track" if track is not None else
+                            "disturbed" if disturbed else
+                            "not_ready" if frame_idx < acquisition_ready_frame
+                            else "cooldown" if cooldown > 0 else "acquire")
+                        audit_track_before = audit_track(track)
                     if track is not None:
+                        landing_watch.acquirer.clear()
+                        # A finder flight supplies its own points and nothing
+                        # else: the finder already followed the flight as far
+                        # as it goes. Searching on past them picked up the
+                        # shaft wobbling in the target (0908-1, frames 210-216),
+                        # and every such point replaced a prearrival impact
+                        # reference with one showing the arrow already in.
+                        finder_track = getattr(track, "from_finder", False)
+                        best = getattr(track, "finder_points", {}).get(frame_idx)
                         # Validate candidates in ranked order.  Previously the
                         # nearest distractor could fail validation and hide a
                         # valid arrow candidate immediately behind it.
-                        for candidate in ranked:
+                        for candidate in (() if finder_track else ranked):
                             if candidate_continues_flight(
                                     track, candidate, frame_idx):
                                 best = candidate
@@ -2798,9 +3901,8 @@ def main():
                                  candidate.threshold,
                                  round(candidate.motion_strength, 1),
                                  round(candidate.motion_fraction, 2),
-                                 candidate_continues_flight(
-                                     track, candidate, frame_idx
-                                 ))
+                                 _flight_verdict(track, candidate,
+                                                 frame_idx))
                                 for candidate in ranked[:5]
                             ]
                             rejected_preview = [
@@ -2809,8 +3911,8 @@ def main():
                                  round(candidate.aspect, 2),
                                  round(candidate.strength, 1),
                                  candidate.threshold,
-                                 candidate_continues_flight(
-                                     track, candidate, frame_idx))
+                                 _flight_verdict(track, candidate,
+                                                 frame_idx))
                                 for candidate in raw_candidates
                                 if candidate not in ranked
                             ][:5]
@@ -2840,13 +3942,14 @@ def main():
                             track.begin_impact_search(frame_idx)
                             track.coast()
                             impact_diff, impact_threshold = track.impact_difference(
-                                gray, residual, adaptive
+                                gray, residual, adaptive,
+                                impact_tolerance(params),
                             )
                             if not disturbed:
                                 track.add_impact_residual(impact_diff)
                             landing = (track.observe_impact_wobble(
                                 pair_diff, impact_diff, impact_threshold, params,
-                                frame_idx, debug=args.verbose,
+                                frame_idx, debug=args.verbose, gray=gray,
                             ) if not disturbed else None)
                             if (landing is None and track.misses >= 5 and
                                     not disturbed):
@@ -2856,28 +3959,42 @@ def main():
                                     ),
                                     frame_idx, params,
                                 )
-                            # A freshly embedded arrow keeps swinging for up to
-                            # a second before it is still enough to read as a
-                            # persistent object. Closing the search a quarter
-                            # of a second after the last flight frame gave up
-                            # while the shaft was still moving, so the landing
-                            # was reported as an extrapolation -- or, when the
-                            # flight was short, not reported at all.
-                            impact_wait = max(8, int(round(1.2 * src_fps)))
                             # Measured against the source clock, not against
                             # the number of frames that happened to carry new
                             # content, so repeated frames cannot stretch the
                             # search to twice its intended duration.
                             expired = frame_idx - track.last_frame >= impact_wait
                             if landing is not None or expired:
-                                if credible_flight(
+                                # The finder has judged its flights already;
+                                # the flight-length rule is for the beam's.
+                                finder_track = getattr(track, "from_finder", False)
+                                if audit_file is not None:
+                                    failure = None if finder_track else \
+                                        credible_flight_failure(
+                                            track, min_flight_speed,
+                                            required_flight,
+                                            landed=landing is not None)
+                                    if failure is None and after_landing(
+                                            track.history, track.start_frame):
+                                        failure = "after_landing"
+                                    audit({"event": "track_end",
+                                           "frame": frame_idx,
+                                           "landed": landing is not None,
+                                           "shot": failure is None,
+                                           "failure": failure,
+                                           "track": audit_track(track)})
+                                if (finder_track or credible_flight(
                                         track, min_flight_speed,
                                         required_flight,
-                                        landed=landing is not None):
+                                        landed=landing is not None)) and \
+                                        not after_landing(track.history,
+                                                          track.start_frame):
                                     shot = ShotResult(
                                         len(completed) + 1, track, frame_idx,
                                         gray.shape, landing is not None, scene,
                                         landing=landing,
+                                        found_by=("trajectory" if finder_track
+                                                  else "flight"),
                                     )
                                     completed.append(shot)
                                     print(
@@ -2891,16 +4008,61 @@ def main():
                                 background = gray.astype(np.float32)
                                 cooldown = max(5, int(round(0.25 * src_fps)))
                     elif not disturbed:
+                        # Why a flight never started is as much a question as
+                        # why a live one was dropped, and nothing else in the
+                        # output answers it. Stay quiet on the genuinely empty
+                        # frames so the interesting ones are readable.
+                        if args.verbose and (acquirer.hypotheses or
+                                             high_signal_count):
+                            beam = sorted(
+                                (len(h.observations)
+                                 for h in acquirer.hypotheses), reverse=True
+                            )[:4]
+                            print(
+                                f"frame {frame_idx}: idle cands="
+                                f"{len(raw_candidates)} high={high_signal_count}"
+                                f" clutter={int(cluttered)} cooldown={cooldown}"
+                                f" ready_in="
+                                f"{max(0, acquisition_ready_frame - frame_idx)}"
+                                f" beam={beam}"
+                                f" top={[(round(c.cx), round(c.cy), round(c.area), round(c.aspect, 2), round(c.angle, 1), round(c.strength)) for c in sorted(raw_candidates, key=lambda c: -c.strength)[:4]]}"
+                            )
                         if frame_idx < acquisition_ready_frame:
                             acquirer.clear()
+                            landing_watch.acquirer.clear()
                         elif cooldown > 0:
                             cooldown -= 1
                             acquirer.clear()
-                        elif not manual_mode or roi is not None:
+                            landing_watch.acquirer.clear()
+                        elif args.acquire == "beam" and (
+                                not manual_mode or roi is not None):
                             observations = acquirer.update(
                                 candidates, frame_idx, min_flight_speed,
                                 gray.shape,
+                                min_observations=(
+                                    ACQUIRE_CLUTTER_CONFIRM_FRAMES if cluttered
+                                    else ACQUIRE_CONFIRM_FRAMES
+                                ),
                             )
+                            # The wide beam watches the same frames. A chain
+                            # the acquirer has just locked is the main
+                            # tracker's to follow, so it is not searched twice.
+                            if observations is None:
+                                landing_watch.observe(
+                                    wide_candidates, frame_idx, gray.shape,
+                                    blocked=after_landing,
+                                )
+                            else:
+                                landing_watch.acquirer.clear()
+                                if after_landing(
+                                        [(o.cx, o.cy) for o in observations],
+                                        observations[0].frame):
+                                    audit({"event": "acquire_after_landing",
+                                           "frame": frame_idx,
+                                           "path": [[o.frame, round(o.cx, 1),
+                                                     round(o.cy, 1)]
+                                                    for o in observations]})
+                                    observations = None
                             if observations is not None:
                                 track = Track.from_observations(
                                     observations,
@@ -2911,10 +4073,132 @@ def main():
                                     ),
                                 )
                                 track.remember_impact_background(aligned, params)
+                                # Context the acquisition was made in. A chain
+                                # of three blobs means something very different
+                                # in a still frame than in one where wind or a
+                                # camera move is lighting up hundreds, so the
+                                # report carries the conditions alongside the
+                                # path.
+                                track.acquisition = {
+                                    "candidates": len(raw_candidates),
+                                    "high_signal": high_signal_count,
+                                    "adaptive_threshold": int(adaptive),
+                                    "residual_fraction": residual_fraction,
+                                    "changed_fraction": float(changed_fraction),
+                                    "cluttered": bool(cluttered),
+                                    "camera_shift_px": round(camera_shift, 3),
+                                    "observations": len(observations),
+                                }
+                                audit({"event": "track_start",
+                                       "frame": frame_idx,
+                                       "cluttered": bool(cluttered),
+                                       "track": audit_track(track)})
                                 print(f"track confirmed at frame {frame_idx} "
                                       f"from {len(observations)} observations "
                                       f"v={np.hypot(*track.velocity):.1f} "
                                       f"path={[(round(o.cx), round(o.cy), round(o.aspect, 1), round(o.motion_strength, 1), round(o.motion_fraction, 2)) for o in observations]}")
+
+                    while pending_flights and \
+                            pending_flights[0]["seed_frame"] < frame_idx:
+                        pending_flights.pop(0)  # seeded on a cut: lost
+                    if pending_flights and not hard_cut and \
+                            pending_flights[0]["seed_frame"] == frame_idx:
+                        flight = pending_flights.pop(0)
+                        if track is not None:
+                            # A new flight ends the last one's wait for its
+                            # landing: one track can no longer hide the next.
+                            finder_track = getattr(track, "from_finder", False)
+                            emitted = (finder_track or credible_flight(
+                                track, min_flight_speed, required_flight)) and \
+                                not after_landing(track.history, track.start_frame)
+                            audit({"event": "track_end", "frame": frame_idx,
+                                   "landed": False, "shot": bool(emitted),
+                                   "failure": None if emitted else "next_flight",
+                                   "track": audit_track(track)})
+                            if emitted:
+                                shot = ShotResult(
+                                    len(completed) + 1, track, frame_idx,
+                                    gray.shape, False, scene,
+                                    found_by=("trajectory" if finder_track
+                                              else "flight"),
+                                )
+                                completed.append(shot)
+                                print(f"shot {shot.shot_id}: estimated landing "
+                                      f"({shot.landing[0]:.1f}, "
+                                      f"{shot.landing[1]:.1f}), the next "
+                                      f"flight began")
+                            background = gray.astype(np.float32)
+                        observations = []
+                        for point_frame, cand in flight["points"][:flight["seed"]]:
+                            observation = Observation(point_frame, cand)
+                            for matrix_frame, recent in recent_matrices:
+                                if point_frame < matrix_frame <= frame_idx and \
+                                        recent is not None:
+                                    observation = observation.transformed(recent)
+                            observations.append(observation)
+                        track = Track.from_observations(
+                            observations,
+                            allow_frame_holds=src_fps >= 45.0,
+                            max_recoveries=(6 if src_fps >= 45.0 else
+                                            4 if args.scale < 0.75 else 1),
+                        )
+                        track.from_finder = True
+                        track.finder_points = dict(flight["points"][flight["seed"]:])
+                        track.remember_impact_background(aligned, params)
+                        track.acquisition = {
+                            "candidates": len(raw_candidates),
+                            "high_signal": high_signal_count,
+                            "adaptive_threshold": int(adaptive),
+                            "residual_fraction": residual_fraction,
+                            "changed_fraction": float(changed_fraction),
+                            "cluttered": bool(cluttered),
+                            "camera_shift_px": round(camera_shift, 3),
+                            "observations": len(flight["points"]),
+                            "finder_score": flight["score"],
+                            "heard": bool(flight["heard"]),
+                        }
+                        audit({"event": "track_start", "frame": frame_idx,
+                               "cluttered": bool(cluttered),
+                               "track": audit_track(track)})
+                        print(f"track from the trajectory finder at frame "
+                              f"{frame_idx}: {len(flight['points'])} points, "
+                              f"score {flight['score']}")
+
+                    for search, landing in landing_watch.step(
+                            frame_idx, gray, residual, pair_diff, adaptive,
+                            disturbed):
+                        if not credible_flight(search, min_flight_speed,
+                                               required_flight, landed=True):
+                            audit({"event": "landing_watch_end",
+                                   "frame": frame_idx, "shot": False,
+                                   "failure": credible_flight_failure(
+                                       search, min_flight_speed,
+                                       required_flight, landed=True),
+                                   "track": audit_track(search)})
+                            continue
+                        if already_reported(completed, search, landing, scene,
+                                            src_fps, params):
+                            audit({"event": "landing_watch_end",
+                                   "frame": frame_idx, "shot": False,
+                                   "failure": "already_reported",
+                                   "track": audit_track(search)})
+                            continue
+                        audit({"event": "landing_watch_end",
+                               "frame": frame_idx, "shot": True,
+                               "failure": None, "track": audit_track(search)})
+                        shot = ShotResult(
+                            len(completed) + 1, search, frame_idx, gray.shape,
+                            True, scene, landing=landing, found_by="landing",
+                        )
+                        completed.append(shot)
+                        print(f"shot {shot.shot_id}: {shot.confidence} "
+                              f"landing ({shot.landing[0]:.1f}, "
+                              f"{shot.landing[1]:.1f}) found by its landing")
+                        if track is None:
+                            acquirer.clear()
+                            landing_watch.acquirer.clear()
+                            background = gray.astype(np.float32)
+                            cooldown = max(5, int(round(0.25 * src_fps)))
 
                     full_mask = np.zeros(gray.shape, np.uint8)
                     if search_roi is not None and mask.size > 1:
@@ -2946,6 +4230,62 @@ def main():
                             # each frame and is not integrated away in time.
                             cv2.accumulateWeighted(gray, background, 0.25)
 
+                    if trace_file is not None:
+                        strongest = sorted(
+                            raw_candidates,
+                            key=lambda c: (-c.strength, c.cx, c.cy),
+                        )[:6]
+                        trace({
+                            "frame": frame_idx,
+                            "matrix": (None if matrix is None else
+                                       [round(float(v), 5)
+                                        for v in np.ravel(matrix)]),
+                            "adaptive": int(adaptive),
+                            "changed": round(float(changed_fraction), 6),
+                            "cut": bool(hard_cut),
+                            "disturbed": bool(disturbed),
+                            "candidates": len(raw_candidates),
+                            "high": int(high_signal_count),
+                            "cluttered": bool(cluttered),
+                            "residual": round(float(residual_fraction), 6),
+                            "top": [[round(float(c.cx), 2), round(float(c.cy), 2),
+                                     round(float(c.area), 1),
+                                     round(float(c.strength), 2)]
+                                    for c in strongest],
+                            "best": (None if best is None else
+                                     [round(float(best.cx), 2),
+                                      round(float(best.cy), 2)]),
+                            "track": track_state(track),
+                            "beam": len(acquirer.hypotheses),
+                            "landing_searches": len(landing_watch.searches),
+                            "shots": len(completed),
+                            "scene": scene,
+                        })
+
+                    if audit_frame(frame_idx):
+                        blobs, blob_count, motion, motion_count = audit_blobs(
+                            residual, pair_diff, adaptive, params,
+                            raw_candidates, search_roi, valid_bounds)
+                        audit({
+                            "frame": frame_idx,
+                            "scene": scene,
+                            "state": audit_state,
+                            "cut": bool(hard_cut),
+                            "disturbed": bool(disturbed),
+                            "changed": round(float(changed_fraction), 5),
+                            "adaptive": int(adaptive),
+                            "cluttered": bool(cluttered),
+                            "track": audit_track_before,
+                            "blobs": blobs,
+                            "blob_count": blob_count,
+                            "motion": motion,
+                            "motion_count": motion_count,
+                            "beam": [[[o.frame, round(o.cx, 1), round(o.cy, 1)]
+                                      for o in h.observations]
+                                     for h in acquirer.hypotheses],
+                        })
+
+                    landing_watch.remember(frame_idx, gray)
                     prev_gray = gray
 
                 if not args.headless:
@@ -2968,6 +4308,10 @@ def main():
                         panel_scale(frame.shape[1], PANEL_W), completed, scene,
                     )
                     writer.write(annotated)
+
+                if (landings_path is not None and
+                        any(shot.scene == scene for shot in completed)):
+                    scene_frames[scene] = frame
 
                 if args.max_frames and frame_idx >= args.max_frames:
                     break
@@ -3037,7 +4381,13 @@ def main():
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             prev_gray = background = track = None
             completed.clear()
+            scene_frames.clear()
+            landings_saved = False
+            landings_video = None
             acquirer.clear()
+            landing_watch.clear()
+            pending_flights[:] = all_flights
+            recent_matrices.clear()
             locked = False
             ended = paused = False
             cooldown = frame_idx = scene = duplicates = 0
@@ -3082,11 +4432,21 @@ def main():
             cv2.imwrite(str(path), composite)
             print(f"saved {path}")
 
-    if track is not None and credible_flight(track, min_flight_speed,
-                                             required_flight):
+    finder_track = getattr(track, "from_finder", False)
+    if track is not None and (finder_track or credible_flight(
+            track, min_flight_speed, required_flight)) and \
+            not after_landing(track.history, track.start_frame):
         shot = ShotResult(len(completed) + 1, track, frame_idx, probe.shape,
-                          False, scene)
+                          False, scene,
+                          found_by="trajectory" if finder_track else "flight")
         completed.append(shot)
+        if last_frame is not None:
+            scene_frames[scene] = last_frame
+
+    if (landings_path is not None and not landings_saved and
+            (args.landings_output or completed or
+             (args.max_frames and frame_idx >= args.max_frames))):
+        save_landing_video()
 
     summary = {
         "source": str(args.source),
@@ -3094,6 +4454,7 @@ def main():
         "source_size": source_size,
         "working_size": [int(probe.shape[1]), int(probe.shape[0])],
         "scale": args.scale,
+        "acquire": args.acquire,
         "frames_read": int(frame_idx),
         "duplicate_frames": int(duplicates),
         # Marks are drawn in the coordinate system of the scene that produced
@@ -3103,6 +4464,8 @@ def main():
         "shots": [shot.as_dict(probe.shape, src_fps, args.scale)
                   for shot in completed],
     }
+    if landings_video is not None:
+        summary["landings_video"] = landings_video
     if args.report:
         report_path = Path(args.report)
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3112,6 +4475,10 @@ def main():
         print(json.dumps(summary, indent=2))
 
     cap.release()
+    if trace_file is not None:
+        trace_file.close()
+    if audit_file is not None:
+        audit_file.close()
     if writer is not None:
         writer.release()
     if not args.headless:
