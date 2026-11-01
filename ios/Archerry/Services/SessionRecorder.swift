@@ -133,7 +133,7 @@ final class SessionRecorder {
         shots = []
         latestLanding = nil
         recordingStarted = Date()
-        pipeline.begin(to: url, sensitivity: AppSettings.shared.detectionSensitivity, stabilise: true)
+        pipeline.begin(to: url, stabilise: true)
         phase = .recording
     }
 

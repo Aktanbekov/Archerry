@@ -185,7 +185,7 @@ struct AnalyzingView: View {
             #endif
             // Decoding and tracking every frame is real work: keep it off the
             // main thread, and stop it if the screen is closed.
-            let sound = ShotSoundDetector.Configuration.sensitivity(AppSettings.shared.detectionSensitivity)
+            let sound = ShotSoundDetector.Configuration()
             let tracking = Task.detached(priority: .userInitiated) {
                 try await ArrowAnalysis.analyse(asset: asset, sound: sound) { value in
                     Task { @MainActor in

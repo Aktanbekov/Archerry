@@ -45,7 +45,7 @@ struct WelcomeView: View {
             )
             .tag(4)
 
-            // Swiping beyond the last dot opens the existing authentication screen.
+            // Swiping beyond the last dot opens the app.
             onboardingPage(
                 title: "Build your rhythm",
                 subtitle: "See your sessions and weekly activity together as you practice.",
@@ -60,7 +60,7 @@ struct WelcomeView: View {
         .onChange(of: page) { _, newPage in
             if newPage > lastPage {
                 page = lastPage
-                onSignIn()
+                onGetStarted()
             }
         }
     }
@@ -114,20 +114,20 @@ struct WelcomeView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Page \(min(page, lastPage) + 1) of \(lastPage + 1)")
 
-            Text(page == lastPage ? "SWIPE LEFT TO SIGN IN" : "SWIPE LEFT TO CONTINUE")
+            Text(page == lastPage ? "SWIPE LEFT TO START" : "SWIPE LEFT TO CONTINUE")
                 .font(.system(size: 11, weight: .semibold))
                 .tracking(1.2)
                 .foregroundStyle(Palette.textTertiary)
 
             Button {
                 if page == lastPage {
-                    onSignIn()
+                    onGetStarted()
                 } else {
                     withAnimation(.easeInOut(duration: 0.28)) { page += 1 }
                 }
             } label: {
                 HStack(spacing: 9) {
-                    Text(page == lastPage ? "Sign In or Create Account" : "Continue")
+                    Text(page == lastPage ? "Get Started" : "Continue")
                     Image(systemName: "arrow.right")
                 }
                 .font(.system(size: 17, weight: .semibold))
@@ -138,12 +138,8 @@ struct WelcomeView: View {
             }
             .buttonStyle(.plain)
 
-            Button(page == lastPage ? "Create account" : "Already have an account? Sign in") {
-                if page == lastPage {
-                    onGetStarted()
-                } else {
-                    onSignIn()
-                }
+            Button("Already have an account? Sign in") {
+                onSignIn()
             }
             .font(.system(size: 14, weight: .medium))
             .foregroundStyle(Palette.accent)

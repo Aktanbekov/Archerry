@@ -22,7 +22,7 @@ navigable, with real local behaviour:
 | Shot history, insights, trends, distribution | Real maths over an in-memory store, which starts empty: nothing adds shots to it yet |
 | Profile sessions and activity | Recorded videos copied into app storage; selected library videos saved by Photos identifier; 12-week activity and weekly streak use these saved sessions |
 | Friends count | Reads `friendUIDs` from the signed-in user's Firestore profile; shows zero until friends are added |
-| Settings (units, face size, sensitivity) | Real, persisted, and applied |
+| Settings (units) | Real, persisted, and applied |
 | Accounts and sign-in | Firebase Authentication: email/password, Google, and Apple |
 | Deleting an account | Profile → Delete Account. The archer signs in again with their provider, then the Apple sign-in is revoked (for Apple accounts), `users/{uid}` and the Firebase user are deleted, and the sessions saved on the phone are removed |
 | Cloud shot sync | Not yet implemented; shot history remains on-device |

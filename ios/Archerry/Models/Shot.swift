@@ -46,13 +46,16 @@ struct Shot: Identifiable, Hashable {
     /// Impact point in unit target space, where (0,0) is dead centre and
     /// ±1 is the outer edge of the face the archer configured.
     var unitPoint: CGPoint {
-        let radius = AppSettings.shared.faceRadiusCM
+        let radius = Self.faceRadiusCM
         return CGPoint(x: xOffset / radius, y: -yOffset / radius)
     }
 
     var ring: TargetRing {
-        TargetFace.ring(forDistanceCM: distanceFromCenter, faceRadiusCM: AppSettings.shared.faceRadiusCM)
+        TargetFace.ring(forDistanceCM: distanceFromCenter, faceRadiusCM: Self.faceRadiusCM)
     }
+
+    /// A 40 cm face.
+    static let faceRadiusCM = 20.0
 
     var speedMPH: Double { speed * 2.2369362921 }
 }

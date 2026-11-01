@@ -25,24 +25,43 @@ struct ProfileSession: Identifiable, Codable, Hashable {
 }
 
 /// Keeps the profile's video history on this device, separated by account.
+/// Signed out, sessions are kept as a guest's; the first account signed in
+/// on the phone with none of its own takes them over.
 @Observable
 @MainActor
 final class ProfileSessionStore {
     private(set) var sessions: [ProfileSession] = []
+    /// The folder sessions are read from and saved to: an account's id, or
+    /// `guest`. nil until `setUser` first runs.
     private var userID: String?
+    private static let guest = "guest"
 
     func setUser(_ id: String?) {
-        guard userID != id else { return }
-        userID = id
+        let owner = id ?? Self.guest
+        guard userID != owner else { return }
+        userID = owner
         sessions = []
-        guard let id, let data = try? Data(contentsOf: metadataURL(for: id)),
+        if owner != Self.guest { adoptGuestSessions(into: owner) }
+        guard let data = try? Data(contentsOf: metadataURL(for: owner)),
               let saved = try? JSONDecoder().decode([ProfileSession].self, from: data)
         else { return }
         sessions = saved.sorted { $0.date > $1.date }
     }
 
+    private func adoptGuestSessions(into id: String) {
+        let files = FileManager.default
+        let guest = directory(for: Self.guest)
+        guard files.fileExists(atPath: metadataURL(for: Self.guest).path),
+              !files.fileExists(atPath: metadataURL(for: id).path)
+        else { return }
+        let account = directory(for: id)
+        try? files.removeItem(at: account)
+        try? files.createDirectory(at: account.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? files.moveItem(at: guest, to: account)
+    }
+
     func addUploaded(_ video: VideoItem) throws {
-        guard let assetIdentifier = video.assetIdentifier, userID != nil else { return }
+        guard let assetIdentifier = video.assetIdentifier else { return }
         guard !sessions.contains(where: { $0.assetIdentifier == assetIdentifier }) else { return }
         sessions.insert(ProfileSession(
             id: UUID(), date: Date(), duration: video.duration, kind: .uploaded,

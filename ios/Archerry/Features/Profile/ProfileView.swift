@@ -13,6 +13,7 @@ struct ProfileView: View {
     @State private var selectedSession: ProfileSession?
     @State private var markingSession: ProfileSession?
     @State private var isDeletingAccount = false
+    @State private var authMode: AuthMode?
 
     var body: some View {
         NavigationStack {
@@ -92,6 +93,15 @@ struct ProfileView: View {
                     }
 
                     SectionCard(title: "Account") {
+                        if !auth.isAuthenticated {
+                            Button {
+                                authMode = .signIn
+                            } label: {
+                                Label("Sign In or Create Account", systemImage: "person.crop.circle")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        } else {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack(spacing: 12) {
                                 Image(systemName: "checkmark.shield.fill")
@@ -132,6 +142,7 @@ struct ProfileView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
                 .screenPadding()
@@ -143,6 +154,9 @@ struct ProfileView: View {
         }
         .sheet(isPresented: $isDeletingAccount) {
             DeleteAccountView()
+        }
+        .fullScreenCover(item: $authMode) { mode in
+            AuthView(mode: mode)
         }
         .sheet(item: $selectedSession) { session in
             if let shots = session.shots {

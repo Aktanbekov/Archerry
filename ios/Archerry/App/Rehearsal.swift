@@ -114,7 +114,7 @@ enum Rehearsal {
                     continuation.resume(returning: (finished, Date().timeIntervalSince(stopped)))
                 }
             }
-            pipeline.begin(to: output, sensitivity: AppSettings.shared.detectionSensitivity, stabilise: true)
+            pipeline.begin(to: output, stabilise: true)
             source.start()
         }
         source.stop()

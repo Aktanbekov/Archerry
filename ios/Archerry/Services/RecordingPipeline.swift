@@ -38,7 +38,6 @@ final class RecordingPipeline {
     private var lastAudioFormat: CMFormatDescription?
 
     private var pendingURL: URL?
-    private var sensitivity = 0.65
     private var stabilise = true
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
@@ -86,10 +85,9 @@ final class RecordingPipeline {
     }
 
     /// Starts recording to `url` with the next video frame.
-    func begin(to url: URL, sensitivity: Double, stabilise: Bool) {
+    func begin(to url: URL, stabilise: Bool) {
         source.queue.async {
             self.pendingURL = url
-            self.sensitivity = sensitivity
             self.stabilise = stabilise
             self.detector = nil
             self.sounds = []
@@ -252,7 +250,7 @@ final class RecordingPipeline {
     private func listen(to buffer: CMSampleBuffer, at time: TimeInterval) {
         guard let sampleRate = AudioSamples.mono(from: buffer, into: &samples) else { return }
         if detector == nil {
-            detector = ShotSoundDetector(sampleRate: sampleRate, configuration: .sensitivity(sensitivity))
+            detector = ShotSoundDetector(sampleRate: sampleRate, configuration: ShotSoundDetector.Configuration())
         }
         let heard = samples.withUnsafeBufferPointer { detector?.process($0, at: time) ?? [] }
         sounds += heard

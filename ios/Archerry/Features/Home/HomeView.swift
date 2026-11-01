@@ -54,7 +54,7 @@ struct HomeView: View {
                     ActionCard(
                         icon: "gearshape.fill",
                         title: "Settings",
-                        subtitle: "Adjust detection, units, etc."
+                        subtitle: "Units and privacy"
                     ) {
                         path.append(.settings)
                     }
