@@ -20,6 +20,22 @@ public struct VideoTrackInfo: Sendable {
         let quarter = Int((degrees / 90).rounded())
         return ((quarter * 90) % 360 + 360) % 360
     }
+
+    /// A decoded size turned upright by `rotation`.
+    public static func upright(_ size: CGSize, rotation: Int) -> CGSize {
+        rotation % 180 == 0 ? size : CGSize(width: size.height, height: size.width)
+    }
+
+    /// The size to decode at, before rotation, so that the shorter side is
+    /// `limit`: the aspect kept, each side even for 4:2:0. Nil when the
+    /// track is no larger, so it decodes as it always has.
+    public func reducedSize(shortSideAtMost limit: Int) -> CGSize? {
+        let short = min(naturalSize.width, naturalSize.height)
+        guard limit > 0, short > CGFloat(limit) else { return nil }
+        let scale = CGFloat(limit) / short
+        func even(_ side: CGFloat) -> CGFloat { max(2, (side * scale / 2).rounded() * 2) }
+        return CGSize(width: even(naturalSize.width), height: even(naturalSize.height))
+    }
 }
 
 /// Decodes a video's frames in order as video-range 4:2:0 buffers: the
@@ -36,7 +52,7 @@ public final class VideoFrameReader {
         let (size, transform, rate) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
         let duration = try await asset.load(.duration).seconds
         let rotation = VideoTrackInfo.rotation(of: transform)
-        let upright = rotation % 180 == 0 ? size : CGSize(width: size.height, height: size.width)
+        let upright = VideoTrackInfo.upright(size, rotation: rotation)
         return VideoTrackInfo(
             naturalSize: size,
             preferredTransform: transform,
@@ -48,9 +64,13 @@ public final class VideoFrameReader {
     }
 
     private let asset: AVAsset
+    private let size: CGSize?
 
-    public init(asset: AVAsset) {
+    /// `size`: have the decoder scale every frame to this size (before
+    /// rotation) instead of delivering the track's own.
+    public init(asset: AVAsset, size: CGSize? = nil) {
         self.asset = asset
+        self.size = size
     }
 
     /// Calls `body` with each frame and its presentation time, in order,
@@ -63,9 +83,14 @@ public final class VideoFrameReader {
         } catch {
             throw Failure.unreadable
         }
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+        var settings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-        ])
+        ]
+        if let size {
+            settings[kCVPixelBufferWidthKey as String] = Int(size.width)
+            settings[kCVPixelBufferHeightKey as String] = Int(size.height)
+        }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw Failure.unreadable }
         reader.add(output)

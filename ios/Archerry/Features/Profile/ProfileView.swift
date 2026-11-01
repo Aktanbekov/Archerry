@@ -11,6 +11,7 @@ struct ProfileView: View {
     @State private var friendCount = 0
     @State private var storedName: String?
     @State private var selectedSession: ProfileSession?
+    @State private var markingSession: ProfileSession?
     @State private var isDeletingAccount = false
 
     var body: some View {
@@ -52,13 +53,12 @@ struct ProfileView: View {
                         } else {
                             LazyVStack(spacing: 12) {
                                 ForEach(sessionStore.sessions) { session in
-                                    Button { selectedSession = session } label: {
-                                        ProfileSessionRow(
-                                            session: session,
-                                            recordingURL: sessionStore.recordingURL(for: session)
-                                        )
-                                    }
-                                    .buttonStyle(PressableButtonStyle())
+                                    ProfileSessionRow(
+                                        session: session,
+                                        recordingURL: sessionStore.recordingURL(for: session),
+                                        onOpen: { selectedSession = session },
+                                        onMarkTarget: { markingSession = session }
+                                    )
                                 }
                             }
                         }
@@ -156,6 +156,17 @@ struct ProfileView: View {
                     session: session,
                     recordingURL: sessionStore.recordingURL(for: session)
                 )
+            }
+        }
+        .sheet(item: $markingSession) { session in
+            if let shots = session.shots {
+                TargetMarkView(
+                    session: session,
+                    shots: shots,
+                    recordingURL: sessionStore.recordingURL(for: session)
+                ) { mark in
+                    sessionStore.setTarget(mark, for: session.id)
+                }
             }
         }
         .task(id: auth.user?.id) {
@@ -396,35 +407,110 @@ private struct WeeklyActivityCard: View {
     }
 }
 
+/// A session in the list: its video, which opens the highlights, and once
+/// the target is marked, how the arrows grouped.
 private struct ProfileSessionRow: View {
     let session: ProfileSession
     let recordingURL: URL?
+    var onOpen: () -> Void
+    var onMarkTarget: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: session.kind == .recorded ? "video.fill" : "square.and.arrow.up.fill")
-                    .foregroundStyle(Palette.accent)
-                Text(session.kind == .recorded ? "Recorded session" : "Uploaded video")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Palette.textPrimary)
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Palette.textTertiary)
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Image(systemName: session.kind == .recorded ? "video.fill" : "square.and.arrow.up.fill")
+                            .foregroundStyle(Palette.accent)
+                        Text(session.kind == .recorded ? "Recorded session" : "Uploaded video")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Palette.textPrimary)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Palette.textTertiary)
+                    }
+
+                    Text("\(session.kind == .recorded ? "Recorded" : "Added") \(session.date.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Palette.textSecondary)
+
+                    ProfileSessionThumbnail(session: session, recordingURL: recordingURL)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(session.kind == .recorded ? "Recorded session" : "Uploaded video"), \(session.date.formatted(date: .abbreviated, time: .shortened)), \(durationText)")
+            .accessibilityAddTraits(.isButton)
 
-            Text("\(session.kind == .recorded ? "Recorded" : "Added") \(session.date.formatted(date: .abbreviated, time: .shortened))")
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.textSecondary)
-
-            ProfileSessionThumbnail(session: session, recordingURL: recordingURL)
+            if let shots = session.shots {
+                Divider().overlay(Palette.stroke)
+                groupFooter(shots)
+            }
         }
         .padding(14)
         .card()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(session.kind == .recorded ? "Recorded session" : "Uploaded video"), \(session.date.formatted(date: .abbreviated, time: .shortened)), \(durationText)")
-        .accessibilityAddTraits(.isButton)
+    }
+
+    @ViewBuilder
+    private func groupFooter(_ shots: [TrackedShot]) -> some View {
+        if shots.isEmpty {
+            Text("No arrows seen")
+                .font(.system(size: 13))
+                .foregroundStyle(Palette.textSecondary)
+        } else if let target = session.target {
+            let group = SessionGroup(shots: shots, mark: target)
+            Button(action: onMarkTarget) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(arrowsLine(group, of: shots))
+                            .font(.statLabel)
+                            .foregroundStyle(Palette.textSecondary)
+                        Spacer()
+                        Label("Target", systemImage: "scope")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Palette.accent)
+                    }
+                    SessionStatsStrip(group: group)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(arrowsLine(group, of: shots)), \(SessionStatsStrip.spoken(group))")
+            .accessibilityHint("Opens the target mark")
+            .accessibilityAddTraits(.isButton)
+        } else {
+            Button(action: onMarkTarget) {
+                HStack(spacing: 12) {
+                    Image(systemName: "scope")
+                        .font(.system(size: 20))
+                        .foregroundStyle(Palette.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(shots.count) \(shots.count == 1 ? "arrow" : "arrows") · Mark the target")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Palette.textPrimary)
+                        Text("See group size, sight correction and misses")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.textSecondary)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Palette.textTertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+        }
+    }
+
+    private func arrowsLine(_ group: SessionGroup, of shots: [TrackedShot]) -> String {
+        let counted = group.arrows.count
+        let line = "\(counted) \(counted == 1 ? "arrow" : "arrows")"
+        let leftOut = shots.count - counted
+        return leftOut > 0 ? "\(line) · \(leftOut) left out" : line
     }
 
     private var durationText: String {
@@ -517,6 +603,18 @@ private struct ProfileSessionThumbnail: View {
     }
 }
 
+/// The file a saved session plays from: the app's own recording, or the
+/// library video, fetched from iCloud if need be.
+enum SessionVideo {
+    static func url(for session: ProfileSession, recordingURL: URL?) async -> URL? {
+        if let recordingURL { return recordingURL }
+        guard let identifier = session.assetIdentifier,
+              let asset = try? await LibraryVideo.loadAsset(identifier: identifier, progress: { _ in })
+        else { return nil }
+        return asset.url
+    }
+}
+
 /// A saved session that has been analysed reopens as its highlights.
 private struct SavedSessionHighlights: View {
     let session: ProfileSession
@@ -556,13 +654,7 @@ private struct SavedSessionHighlights: View {
     }
 
     private func load() async {
-        let url: URL
-        if let recordingURL {
-            url = recordingURL
-        } else if let identifier = session.assetIdentifier,
-                  let asset = try? await LibraryVideo.loadAsset(identifier: identifier, progress: { _ in }) {
-            url = asset.url
-        } else {
+        guard let url = await SessionVideo.url(for: session, recordingURL: recordingURL) else {
             unavailable = true
             return
         }

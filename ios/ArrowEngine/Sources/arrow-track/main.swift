@@ -8,7 +8,8 @@
 //   arrow-track --source clip.mp4 --highlight reel.mp4
 //   arrow-track --source clip.mp4 --sounds --report r.json
 //   arrow-track --source clip.mp4 --sounds-only sounds.json
-//   arrow-track --source clip.mp4 --pipeline [--workers N] --report r.json
+//   arrow-track --source clip.mp4 --pipeline [--workers N] [--capacity N] --report r.json
+//   arrow-track --source clip.mp4 --full-size --report r.json
 //   arrow-track --source clip.mp4 --acquire beam --report r.json
 //   arrow-track --source clip.mp4 --finder-sounds s.json --flights-out f.json
 //   arrow-track --raw-gray W H --fps 30 --candidates-out c.bin < frames.gray
@@ -16,7 +17,9 @@
 //   arrow-track --source clip.mp4 --live --report r.json
 //
 // --source decodes the video exactly as the app does (AVFoundation, video
-// range luma, rotation from the track's transform). --raw-gray reads
+// range luma, rotation from the track's transform; a video larger than
+// 1080p decoded at 1080p, ArrowAnalysis.maximumShortSide). --full-size
+// decodes it at its own size instead. --raw-gray reads
 // unblurred 8-bit gray frames from stdin instead, which is how
 // tracker/port_parity.py feeds the engine the Python tracker's own pixels.
 // The report has the format of `motion_tracker.py --report`, so
@@ -25,7 +28,8 @@
 // report: weak shots nobody heard are dropped, and listed under
 // "sound_hint". --sounds-only writes just the release times heard, in
 // seconds on the file's clock, without running the engine. --pipeline runs the engine as the app does, spread over
-// threads (ArrowPipeline), which must give the same report and trace.
+// threads (ArrowPipeline), which must give the same report and trace;
+// --capacity sets its queue (ArrowAnalysis.queueCapacity by default).
 //
 // --acquire trajectory (the default, as motion_tracker.py's for a video
 // file) finds flights with the trajectory finder: a first pass gathers every
@@ -64,6 +68,8 @@ struct Options {
     var finderSounds: String?
     var flightsOut: String?
     var live = false
+    var fullSize = false
+    var capacity: Int?
 }
 
 func fail(_ message: String) -> Never {
@@ -110,6 +116,8 @@ func parse() -> Options {
         case "--finder-sounds": options.finderSounds = next(arg)
         case "--flights-out": options.flightsOut = next(arg)
         case "--live": options.live = true
+        case "--full-size": options.fullSize = true
+        case "--capacity": options.capacity = max(1, Int(next(arg)) ?? 1)
         default: fail("unknown argument \(arg)")
         }
     }
@@ -135,7 +143,8 @@ final class Engine {
 
     init(configuration: ArrowTracker.Configuration, pipeline workers: Int?) {
         if let workers {
-            guard let pipeline = ArrowPipeline(configuration: configuration, workers: workers) else {
+            let capacity = options.capacity ?? ArrowAnalysis.queueCapacity(workers: workers)
+            guard let pipeline = ArrowPipeline(configuration: configuration, workers: workers, capacity: capacity) else {
                 fail("could not create the engine")
             }
             self.pipeline = pipeline
@@ -286,7 +295,8 @@ if let (width, height) = options.rawGray {
     let info: VideoTrackInfo
     do { info = try await VideoFrameReader.info(of: asset) } catch { fail("cannot read \(source): \(error)") }
     sourceAsset = asset
-    uprightSize = info.uprightSize
+    let decodedSize = options.fullSize ? nil : info.reducedSize(shortSideAtMost: ArrowAnalysis.maximumShortSide)
+    uprightSize = decodedSize.map { VideoTrackInfo.upright($0, rotation: info.rotation) } ?? info.uprightSize
     sourceName = options.sourceName ?? source
     let fps = options.fps ?? (info.nominalFrameRate / Double(options.stride))
     var base = ArrowTracker.Configuration(fps: fps, stabilise: options.stabilise, videoRange: true,
@@ -316,7 +326,7 @@ if let (width, height) = options.rawGray {
         }
         frameTimes = []
         do {
-            try await VideoFrameReader(asset: asset).forEachFrame { buffer, time in
+            try await VideoFrameReader(asset: asset, size: decodedSize).forEachFrame { buffer, time in
                 defer { decoded += 1 }
                 guard decoded % options.stride == 0 else { return true }
                 frameTimes.append(time.seconds)
@@ -334,12 +344,14 @@ if let (width, height) = options.rawGray {
 
     if trajectory && !options.live {
         base.pass = .candidates
-        let first = await pass(base) { _ in }
-        print(String(format: "first pass: %d frames in %.1fs", first.stats.frames, Date().timeIntervalSince(started)))
-        findFlights(first, sounds: sounds)
+        var first: ArrowTracker? = await pass(base) { _ in }
+        print(String(format: "first pass: %d frames in %.1fs", first!.stats.frames, Date().timeIntervalSince(started)))
+        findFlights(first!, sounds: sounds)
         base.pass = .track
         tracker = await pass(base) { second in
-            guard first.giveFlights(to: second) else { fail("cannot give the flights") }
+            // As the app does, the first pass goes before the second decodes.
+            guard first?.giveFlights(to: second) == true else { fail("cannot give the flights") }
+            first = nil
             if let traceWriter { second.setTrace { traceWriter.write($0) } }
         }
     } else {

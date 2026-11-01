@@ -1,3 +1,4 @@
+import ArrowEngine
 import Foundation
 
 enum Format {
@@ -33,5 +34,25 @@ enum Format {
     static func verticalCaption(_ value: Double) -> String {
         if abs(value) < 0.05 { return "Level" }
         return value > 0 ? "High" : "Low"
+    }
+
+    /// Which way to move the sight: "Down · Right", "Up", or "Centred".
+    static func sightMove(_ group: SessionGroup) -> String {
+        guard group.center != nil else { return "—" }
+        let moves = [
+            group.vertical.map { $0 == .up ? "Up" : "Down" },
+            group.horizontal.map { $0 == .right ? "Right" : "Left" },
+        ].compactMap { $0 }
+        return moves.isEmpty ? "Centred" : moves.joined(separator: " · ")
+    }
+
+    /// Where the group sits on the face: "3.2 cm low, 1.5 cm right".
+    static func groupOffset(_ group: SessionGroup) -> String {
+        guard let center = group.center else { return "No hits" }
+        let parts = [
+            group.vertical.map { "\(distance(abs(center.y))) \($0 == .up ? "high" : "low")" },
+            group.horizontal.map { "\(distance(abs(center.x))) \($0 == .right ? "right" : "left")" },
+        ].compactMap { $0 }
+        return parts.isEmpty ? "Group on centre" : parts.joined(separator: ", ")
     }
 }

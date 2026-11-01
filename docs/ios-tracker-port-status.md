@@ -415,6 +415,101 @@ Measured on the Mac:
   passes with no difference anywhere; the simulator's tracking pass shows
   stabiliser and preparation time near zero (prepare 0.5 ms a frame).
 
+### Uploads larger than 1080p are analysed at 1080p (2026-10-29)
+
+On the user's iPhone 14 Pro, analysing a 12 s 4K library video took 308%
+CPU and 1.24 GB. Three changes to `ArrowAnalysis`, mirrored in `arrow-track`
+so that it still analyses as the app does:
+
+1. **Decode at 1080p.** A video whose shorter side is over 1080 is decoded
+   at 1080, scaled by the decoder itself (`kCVPixelBufferWidthKey` and
+   `HeightKey` on the track output; `ArrowAnalysis.maximumShortSide`,
+   `VideoTrackInfo.reducedSize`). 1080p and smaller decode with the same
+   settings as before.
+   - Why this keeps accuracy: the motion detector's settings already scale
+     with the picture diagonal, but the trajectory finder has fixed pixel
+     settings tuned on 1080p (`recur_px`, `seed_area`, `seed_min_speed`).
+     Every regression and parity clip is 1080x1920.
+   - `arrow-track --full-size` decodes at the file's own size, for
+     comparison.
+2. **Release the first pass early.** The first pass's pipeline is released
+   once its flights and camera motion are copied to the second. Before,
+   it held up to 32 frame copies through the second pass, at 12 MB each
+   at 4K.
+3. **Shorter queue.** The analysis queue holds `workers + 4` frames instead
+   of 32 (`ArrowAnalysis.queueCapacity`). A file waits for room, so a deep
+   queue only held memory. Live recording keeps its own queue.
+
+**Speed and memory.** Measured on the Mac (M1 Pro, 3 workers) on the user's
+three 4K HEVC iPhone clips: `IMG_0064.MOV` to `IMG_0066.MOV`, 30 fps
+portrait, in the repo root and not in git.
+
+| Clip | Before: wall, CPU, peak | After: wall, CPU, peak |
+|---|---|---|
+| IMG_0064 (14.6 s, 1 arrow) | 26.6 s, 128 s, 1.94 GB | 8.2 s, 33 s, 0.38 GB |
+| IMG_0065 (11.9 s, 1 arrow) | 21.1 s, 104 s, 1.93 GB | 6.6 s, 27 s, 0.39 GB |
+| IMG_0066 (7.2 s, no archery) | 493 s, 431 s, 24.7 GB; 6 false shots | 82 s, 88 s, 8.0 GB; 8 false shots |
+
+Peak memory on IMG_0064, adding one change at a time:
+
+| Change | Peak memory |
+|---|---|
+| Before | 1.94 GB |
+| Release the first pass early | 1.53 GB |
+| Plus the shorter queue | 1.19 GB, still at 4K |
+| Plus 1080p | 0.41 GB |
+
+The shot was identical at every step except the switch to 1080p.
+
+The shorter queue costs no time. At 1080p, IMG_0064 and IMG_0065 take
+the same wall time (within 0.3 s over two runs each) with 7 or 32
+frames, and about 70 MB less memory.
+
+**On the phone.** The user ran a debug build from Xcode on an iPhone 14 Pro
+and uploaded 4K library videos. These figures are read off Xcode's gauges
+(two uploads):
+
+| | Before | After |
+|---|---|---|
+| Peak memory | 1.24 GB | 258 MB |
+| CPU per upload | not timed | up to about 330%, for about 25-29 s |
+| Energy impact | Very High | High |
+
+The thermal state stayed nominal. The phone runs about 4x slower than the
+M1 Pro, which takes 6.6-8.2 s on these clips. The debug line's exact
+analysis time was not collected.
+
+**Checks.**
+- `port_parity.py --stage A B L` passes on every clip for both
+  acquisitions, with identical traces. session1's trajectory regression
+  is 41/42 found, 5 false, 0 lost, 0 gained.
+- `swift test` passes 28 tests; 1 is skipped (the simulator parity test).
+- Stage S was not rerun. `ParityClipTests` decodes without a size, as
+  before.
+
+**Accuracy.** Both arrows are found at 1080p.
+- IMG_0065: same impact frame. The landing is 5.7 px away, and the path
+  is a median 4.9 px away (1080p pixels).
+- IMG_0064: the path is a median 8.7 px away (max 31.5), and the impact is
+  3 frames earlier (395 against 398).
+  - At 4K the landing was estimated. Mapped onto frame 415 by aligning
+    the frames, it falls on bare grass in front of the backstop, where
+    nothing changed.
+  - At 1080p it is a persistent landing on the backstop curtain, next to
+    where the curtain moved.
+
+**Open: the finder blows up on a cluttered, shaking clip at any size.**
+IMG_0066 is a hand-held walk through brush: 69 scenes at 1080p, 139 at
+4K.
+- Blobs per usable frame: a median of 725 and up to 2171; session1
+  averages 26. 617 of the 725 are seedable.
+- `seeds()` tries every seedable triplet over three frames, up to about
+  4e10 here. `all_flights` holds the time and memory, as sampled.
+- At 8 GB even at 1080p, a phone would kill the app.
+- Bounding this changes the finder, so it goes into
+  `trajectory_finder.py` first, with `shot_regression.py`, then into the
+  port, with `port_parity.py`.
+
 ### Running the checks
 
 ```bash
@@ -451,15 +546,15 @@ about 30 minutes; a slice group whose flags are unchanged is reused.
 | `Sources/CArrowEngine/src/landing_watch.cpp`, `candidates.cpp`, `trajectory_finder.cpp` | LandingWatch; the candidate stage and table; the trajectory finder and `LiveFinder` (2026-10-29) |
 | `Sources/CArrowEngine/src/player_gray.cpp` | The exact YUV-to-gray conversion |
 | `Sources/ArrowEngine/ArrowTracker.swift` | Swift wrapper |
-| `Sources/ArrowEngine/VideoFrameReader.swift` | AVAssetReader decode (420v), rotation from the track transform |
-| `Sources/ArrowEngine/ArrowAnalysis.swift` | Whole-file analysis for uploads; stride 2 above 45 fps |
+| `Sources/ArrowEngine/VideoFrameReader.swift` | AVAssetReader decode (420v), rotation from the track transform; optionally scaled by the decoder (`reducedSize`) |
+| `Sources/ArrowEngine/ArrowAnalysis.swift` | Whole-file analysis for uploads; stride 2 above 45 fps; larger than 1080p decoded at 1080p; a queue of `workers + 4` frames |
 | `Sources/CArrowEngine/src/pipeline.cpp` | `Pipeline`: worker threads prepare frames, one thread runs `MotionStage`, one tracks; frames wait in a queue of copies. `ae_pipeline_*` in the C API |
 | `Sources/CArrowEngine/src/frame_convert.cpp` | Camera/decoder planes to the upright gray (player gray with chroma, the fitted LUT without) |
 | `Sources/ArrowEngine/ArrowPipeline.swift` | Swift wrapper for the pipeline; `push(pixelBuffer:wait:)`, `finish()`, shots handed over on the tracking thread |
 | `Sources/ArrowEngine/LiveArrowTracker.swift` | Live tracking. It takes one frame per 1/30 s slot and copies it into an `ArrowPipeline`; frames queue (300 MB, about 3 s of 1080p) while the tracker is busy. Only when the queue is full is a frame dropped; `needsReanalysis` is set if a run of 2+ frames, or more than 1%, was dropped |
 | `Sources/ArrowEngine/TrackedShot.swift` | The app's shot model: times in seconds, positions as fractions of the upright picture, path, `landingSeen` |
 | `Sources/ArrowEngine/HighlightReel.swift` | Composition plus custom compositor. Per shot: 1 s lead-in, the flight 4x slower, a 1.2 s tail. Then a 3 s summary. `playerItem()` is the plain composition (Xcode 27 bug, above) and `drawOverlay(in:at:)` draws the marks for any reel time; export and still images use the compositor |
-| `Sources/arrow-track/main.swift` | Mac harness: `--source`, `--raw-gray W H`, `--report`, `--trace`, `--stride`, `--fps`, `--highlight`, `--dump-gray`, `--sounds` (applies `SoundHint` to the report), `--pipeline [--workers N]` (as the app runs it), `--selftest` |
+| `Sources/arrow-track/main.swift` | Mac harness: `--source`, `--raw-gray W H`, `--report`, `--trace`, `--stride`, `--fps`, `--highlight`, `--dump-gray`, `--sounds` (applies `SoundHint` to the report), `--pipeline [--workers N] [--capacity N]` (as the app runs it), `--full-size` (no 1080p limit), `--selftest` |
 | `Tests/ArrowEngineTests/HighlightReelTests.swift` | A synthetic portrait clip: the reel's plan, the overlay, that the player item plays upright, and that the export is upright with the landing drawn in. Run on the Mac and in the simulator |
 | `Tests/ArrowEngineTests/ParityClipTests.swift` | Stage S of `port_parity.py`, through `ArrowPipeline`; skipped unless it sets `ARROW_PARITY_JOBS` |
 | `Tests/ArrowEngineTests/PipelineTests.swift`, `LiveArrowTrackerTests.swift` | A synthetic shaking scene with one arrow: the pipeline (1 and 3 workers, a full queue) and the live tracker (30 and 60 fps) give the single-threaded trace and report exactly |

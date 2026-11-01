@@ -20,6 +20,8 @@ struct ProfileSession: Identifiable, Codable, Hashable {
     var shots: [TrackedShot]?
     /// The Python tracker version the engine mirrored when it found them.
     var engineVersion: String?
+    /// Where the archer marked the target face, once they have.
+    var target: TargetMark? = nil
 }
 
 /// Keeps the profile's video history on this device, separated by account.
@@ -59,6 +61,15 @@ final class ProfileSessionStore {
         guard let index = sessions.firstIndex(where: { $0.assetIdentifier == identifier }) else { return }
         sessions[index].shots = shots
         sessions[index].engineVersion = ArrowTracker.portOf
+        // The face has not moved, but the shots are numbered afresh.
+        sessions[index].target?.excluded = []
+        try? save()
+    }
+
+    /// Keeps where the archer marked the target, or forgets it.
+    func setTarget(_ mark: TargetMark?, for id: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[index].target = mark
         try? save()
     }
 

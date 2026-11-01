@@ -47,6 +47,17 @@ public enum ArrowAnalysis {
         rate > 45 ? 2 : 1
     }
 
+    /// A larger video is decoded at this size (its shorter side): the
+    /// tracker was tested on 1080p, and a 4K frame costs it four times the
+    /// work and memory. 1080p and smaller decode as they are.
+    public static let maximumShortSide = 1080
+
+    /// Frames waiting to be prepared, per pipeline. A file waits for room
+    /// rather than dropping frames, so a deep queue only holds memory.
+    public static func queueCapacity(workers: Int) -> Int {
+        workers + 4
+    }
+
     /// Analyse `asset`, reporting progress from 0 to 1. Cancellable. With a
     /// `sound` configuration, the sound track is listened to: the finder
     /// weighs it, or (beam) `SoundHint` is applied; nil hears nothing.
@@ -67,6 +78,7 @@ public enum ArrowAnalysis {
         }
         let rate = info.nominalFrameRate > 0 ? info.nominalFrameRate : 30
         let stride = stride(forFrameRate: rate)
+        let decodedSize = info.reducedSize(shortSideAtMost: maximumShortSide)
         let fps = rate / Double(stride)
         let trajectory = acquire == .trajectory
         let configuration = ArrowTracker.Configuration(fps: fps, stabilise: stabilise, videoRange: true,
@@ -92,13 +104,15 @@ public enum ArrowAnalysis {
         /// One pass over the file; `before` runs before its first frame.
         func pass(_ configuration: ArrowTracker.Configuration, number: Int,
                   before: (ArrowTracker) -> Void = { _ in }) async throws -> (ArrowPipeline, [Double]) {
-            guard let pipeline = ArrowPipeline(configuration: configuration) else { throw Failure.engine }
+            let workers = ArrowPipeline.defaultWorkers
+            guard let pipeline = ArrowPipeline(configuration: configuration, workers: workers,
+                                               capacity: queueCapacity(workers: workers)) else { throw Failure.engine }
             before(pipeline.tracker)
             var decoded = 0
             var frameTimes: [Double] = []
             var reported = 0.0
             do {
-                try await VideoFrameReader(asset: asset).forEachFrame { buffer, time in
+                try await VideoFrameReader(asset: asset, size: decodedSize).forEachFrame { buffer, time in
                     try Task.checkCancellation()
                     defer { decoded += 1 }
                     guard decoded % stride == 0 else { return true }
@@ -121,6 +135,7 @@ public enum ArrowAnalysis {
         }
 
         var candidates: ArrowPipeline?
+        var candidateStats: ArrowTracker.Stats?
         var flights = 0
         if trajectory {
             var first = configuration
@@ -131,10 +146,14 @@ public enum ArrowAnalysis {
             candidates = gathered
         }
         let (pipeline, frameTimes) = try await pass(configuration, number: trajectory ? 2 : 1) { tracker in
+            // The flights and camera motion are copied over, so the first
+            // pass's frames and buffers can go before the second decodes.
             candidates?.tracker.giveFlights(to: tracker)
+            candidateStats = candidates?.tracker.stats
+            candidates = nil
         }
         let tracker = pipeline.tracker
-        let size = info.uprightSize
+        let size = decodedSize.map { VideoTrackInfo.upright($0, rotation: info.rotation) } ?? info.uprightSize
         let tracked = tracker.shots.map { TrackedShot($0, frameTimes: frameTimes, size: size) }
         // The finder has already weighed the sound, by the same rule as
         // SoundHint with the flight's score as its strength; only the beam's
@@ -156,7 +175,7 @@ public enum ArrowAnalysis {
             unheard: tracked.count - shots.count,
             info: info,
             stats: tracker.stats,
-            candidateStats: candidates?.tracker.stats,
+            candidateStats: candidateStats,
             flights: flights,
             fps: fps,
             report: tracker.reportJSON(source: (asset as? AVURLAsset)?.url.lastPathComponent ?? "video")
