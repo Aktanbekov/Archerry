@@ -115,6 +115,9 @@ struct PlacementSection: View {
     private func sentence(_ placement: SessionInsights.Placement) -> String {
         let vertical = placement.vertical, horizontal = placement.horizontal
         guard vertical != nil || horizontal != nil else {
+            if !unsure(placement).isEmpty {
+                return hasSight ? "No clear sight change yet." : "No clear change to your aim yet."
+            }
             return hasSight ? "Your group is centred. Leave your sight where it is."
                             : "Your group is centred. Keep aiming where you are."
         }
@@ -137,19 +140,23 @@ struct PlacementSection: View {
         return parts.isEmpty ? "Group centre on the middle of the face." : "Group centre \(parts.joined(separator: ", "))."
     }
 
-    private func note(_ placement: SessionInsights.Placement) -> String? {
+    /// Axes off centre by more than the dead zone, but by too little for
+    /// the number of arrows to call.
+    private func unsure(_ placement: SessionInsights.Placement) -> [String] {
         let deadZone = SessionGroup.centred * placement.faceSizeCM
-        let unsure = [
+        return [
             placement.vertical == nil && abs(placement.y) > deadZone ? "up and down" : nil,
             placement.horizontal == nil && abs(placement.x) > deadZone ? "left and right" : nil,
         ].compactMap { $0 }
-        if !unsure.isEmpty {
-            return "Too few arrows to be sure about \(unsure.joined(separator: " or ")) yet."
-        }
-        if placement.vertical != nil || placement.horizontal != nil {
-            return hasSight ? "Move part of the way, then check the next end." : nil
-        }
-        return nil
+    }
+
+    private func note(_ placement: SessionInsights.Placement) -> String? {
+        let unsure = unsure(placement)
+        let move = hasSight && (placement.vertical != nil || placement.horizontal != nil)
+            ? "Move part of the way, then check the next end." : nil
+        let wait = unsure.isEmpty ? nil : "Too few arrows to be sure about \(unsure.joined(separator: " or ")) yet."
+        let notes = [move, wait].compactMap { $0 }
+        return notes.isEmpty ? nil : notes.joined(separator: " ")
     }
 }
 
@@ -306,17 +313,15 @@ struct TempoSection: View {
         }
     }
 
-    private func seconds(_ value: Double) -> String {
-        "\(Int(value.rounded())) s"
-    }
-
     private func sentence(_ tempo: SessionInsights.Tempo) -> String {
         let pace = "about one arrow every \(Int(tempo.median.rounded())) seconds"
         return tempo.isSteady ? "You shoot at a steady pace, \(pace)." : "Your pace varies, \(pace) on average."
     }
 
     private func detail(_ tempo: SessionInsights.Tempo) -> String {
-        "Most arrows were \(seconds(tempo.lowerQuartile)) to \(seconds(tempo.upperQuartile)) apart."
+        let lower = Int(tempo.lowerQuartile.rounded()), upper = Int(tempo.upperQuartile.rounded())
+        return lower == upper ? "Most arrows were about \(lower) seconds apart."
+                              : "Most arrows were \(lower) to \(upper) seconds apart."
     }
 
     private func note(_ tempo: SessionInsights.Tempo) -> String? {

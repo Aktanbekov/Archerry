@@ -30,22 +30,24 @@ struct TrendChart: View {
 
     var body: some View {
         Chart(points) { point in
-            LineMark(x: .value("Session", point.index), y: .value(unit, point.value))
+            LineMark(x: .value("Session", Double(point.index)), y: .value(unit, point.value))
                 .foregroundStyle(by: .value("Measure", point.series))
                 .interpolationMethod(.linear)
-            PointMark(x: .value("Session", point.index), y: .value(unit, point.value))
+            PointMark(x: .value("Session", Double(point.index)), y: .value(unit, point.value))
                 .foregroundStyle(by: .value("Measure", point.series))
                 .symbolSize(24)
                 .accessibilityLabel("\(point.series), \(point.date.formatted(date: .abbreviated, time: .omitted))")
                 .accessibilityValue("\(point.value.formatted(.number.precision(.fractionLength(1)))) \(unit)")
         }
         .chartForegroundStyleScale(domain: series, range: series.indices.map { $0 == 0 ? Palette.accent : Color.secondary })
-        .chartXScale(domain: 0...max(lastIndex, 1))
+        // Half a session either side, so the first and last dates have room
+        // and are not on the ends of the axis, where they would be dropped.
+        .chartXScale(domain: -0.5...Double(max(lastIndex, 1)) + 0.5)
         .chartXAxis {
-            AxisMarks(values: labelledIndices) { value in
+            AxisMarks(values: labelledIndices.map(Double.init)) { value in
                 AxisGridLine()
                 AxisValueLabel {
-                    if let index = value.as(Int.self), let date = dates[index] {
+                    if let index = value.as(Double.self), let date = dates[Int(index.rounded())] {
                         Text(date, format: .dateTime.month(.abbreviated).day())
                     }
                 }

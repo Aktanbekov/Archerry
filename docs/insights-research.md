@@ -27,6 +27,9 @@ says "may" and gives the number, not a diagnosis.
 
 What we do: pool the hits from the last 5 sessions on the same face size as
 the latest one (face size stands in for distance, which we do not know).
+When a centre is off but too uncertain to call, the app says "No clear sight
+change yet" and which axis needs more arrows; when it does call a move, it
+adds "Move part of the way, then check the next end", following Park.
 An axis gets a correction only when the centre is both outside the existing
 dead zone (2.5% of the face diameter, as `SessionGroup` uses) and more than
 two standard errors from the middle, so a handful of arrows cannot move the
@@ -112,6 +115,8 @@ clear link" unless one lands at least 20% farther from the group.
 
 Not claimed: aiming time or hold time. The video shows when the arrow left,
 not when the draw or the aim began, so the gap includes nocking and setup.
+Tempo also assumes one archer in the video: with several on the line
+(session1.mp4 has arrows about 4 s apart) the gaps mix their shots.
 
 ### 7. Fliers
 
