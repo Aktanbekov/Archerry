@@ -120,6 +120,21 @@ final class ProfileSessionStore {
         }
     }
 
+    /// Forgets a session, and deletes its recording if the app made one.
+    /// A library video stays in Photos.
+    func delete(_ session: ProfileSession) {
+        guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+        let recording = recordingURL(for: session)
+        let removed = sessions.remove(at: index)
+        do {
+            try save()
+        } catch {
+            sessions.insert(removed, at: index)
+            return
+        }
+        if let recording { try? FileManager.default.removeItem(at: recording) }
+    }
+
     /// Removes every session saved for an account, recordings included, when
     /// the account is deleted. Library videos stay in Photos.
     func deleteSessions(ofUser id: String) {

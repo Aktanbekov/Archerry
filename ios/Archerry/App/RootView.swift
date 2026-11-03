@@ -38,7 +38,6 @@ struct RootView: View {
 
 #Preview {
     RootView()
-        .environment(ShotStore())
         .environment(ProfileSessionStore())
         .environment(AuthService())
 }

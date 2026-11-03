@@ -1,7 +1,6 @@
 import SwiftUI
 
 enum HomeRoute: Hashable {
-    case result(Shot)
     case settings
 }
 
@@ -12,7 +11,6 @@ struct HomeView: View {
     var onNewAnalysis: () -> Void = {}
     /// Goes straight to recording a session.
     var onRecord: () -> Void = {}
-    @Environment(ShotStore.self) private var store
     @Environment(ProfileSessionStore.self) private var sessionStore
 
     @State private var path: [HomeRoute] = []
@@ -58,13 +56,6 @@ struct HomeView: View {
                     ) {
                         path.append(.settings)
                     }
-
-                    if let latest = store.shots.first {
-                        RecentShotCard(shot: latest) {
-                            path.append(.result(latest))
-                        }
-                        .padding(.top, 8)
-                    }
                 }
                 .screenPadding()
                 .padding(.bottom, 44)
@@ -73,13 +64,8 @@ struct HomeView: View {
             .scrollIndicators(.hidden)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: TrajectoryRoute.self) { route in
-                TrajectoryView(shot: route.shot)
-            }
             .navigationDestination(for: HomeRoute.self) { route in
                 switch route {
-                case .result(let shot):
-                    ShotResultView(shot: shot)
                 case .settings:
                     SettingsView()
                 }
@@ -181,37 +167,8 @@ struct ActionCard: View {
     }
 }
 
-struct RecentShotCard: View {
-    let shot: Shot
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                TargetThumbnail(hit: shot.unitPoint, size: 46)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Last shot")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Palette.textSecondary)
-                    Text(Format.distance(shot.distanceFromCenter))
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Palette.textPrimary)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Palette.textTertiary)
-            }
-            .padding(14)
-            .card()
-        }
-        .buttonStyle(PressableButtonStyle())
-    }
-}
-
 #Preview {
     MainTabView()
-        .environment(ShotStore())
         .environment(ProfileSessionStore())
         .environment(AuthService())
 }

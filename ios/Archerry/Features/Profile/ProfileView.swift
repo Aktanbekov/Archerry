@@ -4,14 +4,11 @@ import Photos
 import SwiftUI
 
 struct ProfileView: View {
-    @Environment(ShotStore.self) private var store
     @Environment(ProfileSessionStore.self) private var sessionStore
     @Environment(AuthService.self) private var auth
     @AppStorage("bowStyle") private var bowStyle = BowStyle.recurve.rawValue
     @State private var friendCount = 0
     @State private var storedName: String?
-    @State private var selectedSession: ProfileSession?
-    @State private var markingSession: ProfileSession?
     @State private var isDeletingAccount = false
     @State private var authMode: AuthMode?
 
@@ -33,48 +30,9 @@ struct ProfileView: View {
                     HStack(spacing: Metrics.cardSpacing) {
                         StatTile(label: "Friends", value: "\(friendCount)")
                         StatTile(label: "Sessions", value: "\(sessionStore.sessions.count)")
-                        StatTile(label: "Shots", value: "\(store.shots.count)")
                     }
 
                     WeeklyActivityCard(sessions: sessionStore.sessions)
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("My Sessions")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(Palette.textPrimary)
-
-                        if sessionStore.sessions.isEmpty {
-                            EmptyStateView(
-                                icon: "video.badge.plus",
-                                title: "No sessions yet",
-                                message: "Record a session or select a video to see it here."
-                            )
-                            .padding(16)
-                            .card()
-                        } else {
-                            LazyVStack(spacing: 12) {
-                                ForEach(sessionStore.sessions) { session in
-                                    ProfileSessionRow(
-                                        session: session,
-                                        recordingURL: sessionStore.recordingURL(for: session),
-                                        onOpen: { selectedSession = session },
-                                        onMarkTarget: { markingSession = session }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    HStack(spacing: Metrics.cardSpacing) {
-                        StatTile(
-                            label: "Best Group",
-                            value: bestGroup.map { Format.distance($0) } ?? "—"
-                        )
-                        StatTile(
-                            label: "Hit Rate",
-                            value: store.shots.isEmpty ? "—" : Format.percent(store.hitRate(in: .all))
-                        )
-                    }
 
                     SectionCard(title: "Equipment") {
                         HStack {
@@ -158,31 +116,6 @@ struct ProfileView: View {
         .fullScreenCover(item: $authMode) { mode in
             AuthView(mode: mode)
         }
-        .sheet(item: $selectedSession) { session in
-            if let shots = session.shots {
-                SavedSessionHighlights(
-                    session: session,
-                    shots: shots,
-                    recordingURL: sessionStore.recordingURL(for: session)
-                )
-            } else {
-                ProfileSessionPlayer(
-                    session: session,
-                    recordingURL: sessionStore.recordingURL(for: session)
-                )
-            }
-        }
-        .sheet(item: $markingSession) { session in
-            if let shots = session.shots {
-                TargetMarkView(
-                    session: session,
-                    shots: shots,
-                    recordingURL: sessionStore.recordingURL(for: session)
-                ) { mark in
-                    sessionStore.setTarget(mark, for: session.id)
-                }
-            }
-        }
         .task(id: auth.user?.id) {
             guard let id = auth.user?.id else {
                 friendCount = 0
@@ -236,10 +169,6 @@ struct ProfileView: View {
             }
         }
         return auth.user?.email ?? "Signed in"
-    }
-
-    private var bestGroup: Double? {
-        store.shots.map(\.distanceFromCenter).min()
     }
 }
 
@@ -421,332 +350,6 @@ private struct WeeklyActivityCard: View {
     }
 }
 
-/// A session in the list: its video, which opens the highlights, and once
-/// the target is marked, how the arrows grouped.
-private struct ProfileSessionRow: View {
-    let session: ProfileSession
-    let recordingURL: URL?
-    var onOpen: () -> Void
-    var onMarkTarget: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Button(action: onOpen) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Image(systemName: session.kind == .recorded ? "video.fill" : "square.and.arrow.up.fill")
-                            .foregroundStyle(Palette.accent)
-                        Text(session.kind == .recorded ? "Recorded session" : "Uploaded video")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Palette.textPrimary)
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Palette.textTertiary)
-                    }
-
-                    Text("\(session.kind == .recorded ? "Recorded" : "Added") \(session.date.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Palette.textSecondary)
-
-                    ProfileSessionThumbnail(session: session, recordingURL: recordingURL)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressableButtonStyle())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(session.kind == .recorded ? "Recorded session" : "Uploaded video"), \(session.date.formatted(date: .abbreviated, time: .shortened)), \(durationText)")
-            .accessibilityAddTraits(.isButton)
-
-            if let shots = session.shots {
-                Divider().overlay(Palette.stroke)
-                groupFooter(shots)
-            }
-        }
-        .padding(14)
-        .card()
-    }
-
-    @ViewBuilder
-    private func groupFooter(_ shots: [TrackedShot]) -> some View {
-        if shots.isEmpty {
-            Text("No arrows seen")
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.textSecondary)
-        } else if let target = session.target {
-            let group = SessionGroup(shots: shots, mark: target)
-            Button(action: onMarkTarget) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text(arrowsLine(group, of: shots))
-                            .font(.statLabel)
-                            .foregroundStyle(Palette.textSecondary)
-                        Spacer()
-                        Label("Target", systemImage: "scope")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Palette.accent)
-                    }
-                    SessionStatsStrip(group: group)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressableButtonStyle())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(arrowsLine(group, of: shots)), \(SessionStatsStrip.spoken(group))")
-            .accessibilityHint("Opens the target mark")
-            .accessibilityAddTraits(.isButton)
-        } else {
-            Button(action: onMarkTarget) {
-                HStack(spacing: 12) {
-                    Image(systemName: "scope")
-                        .font(.system(size: 20))
-                        .foregroundStyle(Palette.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(shots.count) \(shots.count == 1 ? "arrow" : "arrows") · Mark the target")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Palette.textPrimary)
-                        Text("See group size, sight correction and misses")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Palette.textSecondary)
-                    }
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Palette.textTertiary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressableButtonStyle())
-        }
-    }
-
-    private func arrowsLine(_ group: SessionGroup, of shots: [TrackedShot]) -> String {
-        let counted = group.arrows.count
-        let line = "\(counted) \(counted == 1 ? "arrow" : "arrows")"
-        let leftOut = shots.count - counted
-        return leftOut > 0 ? "\(line) · \(leftOut) left out" : line
-    }
-
-    private var durationText: String {
-        let seconds = max(0, Int(session.duration.rounded()))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
-private struct ProfileSessionThumbnail: View {
-    let session: ProfileSession
-    let recordingURL: URL?
-
-    @State private var thumbnail: UIImage?
-
-    var body: some View {
-        Color.clear
-            .aspectRatio(16 / 9, contentMode: .fit)
-            .overlay {
-                if let thumbnail {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Palette.surfaceElevated
-                        .overlay {
-                            Image(systemName: "video.fill")
-                                .font(.system(size: 28))
-                                .foregroundStyle(Palette.textTertiary)
-                        }
-                }
-            }
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 54, height: 54)
-                    .background(.black.opacity(0.55), in: Circle())
-            }
-            .overlay(alignment: .bottomTrailing) {
-                Text(durationText)
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(.black.opacity(0.7), in: Capsule())
-                    .padding(9)
-            }
-            .task(id: session.id) { await loadThumbnail() }
-    }
-
-    private var durationText: String {
-        let seconds = max(0, Int(session.duration.rounded()))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-
-    private func loadThumbnail() async {
-        thumbnail = nil
-
-        if let recordingURL {
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: recordingURL))
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 800, height: 450)
-            let seconds = min(1, max(0, session.duration / 2))
-            let time = CMTime(seconds: seconds, preferredTimescale: 600)
-            if let (image, _) = try? await generator.image(at: time), !Task.isCancelled {
-                thumbnail = UIImage(cgImage: image)
-            }
-            return
-        }
-
-        guard let identifier = session.assetIdentifier,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject
-        else { return }
-
-        let options = PHImageRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .highQualityFormat
-        options.resizeMode = .fast
-        PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: CGSize(width: 800, height: 450),
-            contentMode: .aspectFill,
-            options: options
-        ) { image, _ in
-            guard let image else { return }
-            Task { @MainActor in thumbnail = image }
-        }
-    }
-}
-
-/// The file a saved session plays from: the app's own recording, or the
-/// library video, fetched from iCloud if need be.
-enum SessionVideo {
-    static func url(for session: ProfileSession, recordingURL: URL?) async -> URL? {
-        if let recordingURL { return recordingURL }
-        guard let identifier = session.assetIdentifier,
-              let asset = try? await LibraryVideo.loadAsset(identifier: identifier, progress: { _ in })
-        else { return nil }
-        return asset.url
-    }
-}
-
-/// A saved session that has been analysed reopens as its highlights.
-private struct SavedSessionHighlights: View {
-    let session: ProfileSession
-    let shots: [TrackedShot]
-    let recordingURL: URL?
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var recorded: RecordedSession?
-    @State private var unavailable = false
-
-    var body: some View {
-        Group {
-            if let recorded {
-                HighlightsView(session: recorded) { dismiss() }
-            } else if unavailable {
-                NavigationStack {
-                    EmptyStateView(
-                        icon: "video.slash",
-                        title: "Video unavailable",
-                        message: "The video was removed or photo access changed."
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Palette.background)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { dismiss() }
-                        }
-                    }
-                }
-            } else {
-                ProgressView().tint(Palette.accent)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Palette.background)
-            }
-        }
-        .task { await load() }
-    }
-
-    private func load() async {
-        guard let url = await SessionVideo.url(for: session, recordingURL: recordingURL) else {
-            unavailable = true
-            return
-        }
-        recorded = RecordedSession(
-            id: session.id,
-            date: session.date,
-            origin: session.kind == .recorded ? .recorded : .library,
-            videoURL: url,
-            duration: session.duration,
-            shots: shots
-        )
-    }
-}
-
-private struct ProfileSessionPlayer: View {
-    let session: ProfileSession
-    let recordingURL: URL?
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var player: AVPlayer?
-    @State private var unavailable = false
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let player {
-                    VideoPlayer(player: player)
-                        .frame(maxHeight: 360)
-                } else if unavailable {
-                    EmptyStateView(
-                        icon: "video.slash",
-                        title: "Video unavailable",
-                        message: "The video was removed or photo access changed."
-                    )
-                } else {
-                    ProgressView().tint(Palette.accent)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Palette.background)
-            .navigationTitle(session.kind == .recorded ? "Recorded session" : "Uploaded video")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .task { await loadVideo() }
-        .onDisappear { player?.pause() }
-    }
-
-    private func loadVideo() async {
-        if let recordingURL {
-            player = AVPlayer(url: recordingURL)
-            return
-        }
-        guard let identifier = session.assetIdentifier,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject
-        else {
-            unavailable = true
-            return
-        }
-        let options = PHVideoRequestOptions()
-        options.isNetworkAccessAllowed = true
-        let item: AVPlayerItem? = await withCheckedContinuation { continuation in
-            PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { item, _ in
-                continuation.resume(returning: item)
-            }
-        }
-        if let item {
-            player = AVPlayer(playerItem: item)
-        } else {
-            unavailable = true
-        }
-    }
-}
-
 enum BowStyle: String, CaseIterable, Identifiable {
     case recurve = "Recurve"
     case compound = "Compound"
@@ -758,7 +361,6 @@ enum BowStyle: String, CaseIterable, Identifiable {
 
 #Preview {
     ProfileView()
-        .environment(ShotStore())
         .environment(ProfileSessionStore())
         .environment(AuthService())
 }

@@ -81,6 +81,9 @@ public struct SessionGroup: Sendable {
         public var x: Double
         public var y: Double
         public var isMiss: Bool
+        /// The arrow was seen to stay where it landed, rather than its
+        /// landing being projected from the end of its flight.
+        public var landingSeen: Bool = true
 
         public var distance: Double { (x * x + y * y).squareRoot() }
     }
@@ -96,6 +99,8 @@ public struct SessionGroup: Sendable {
     /// The middle of the hits, in centimetres from the centre of the face.
     public let center: (x: Double, y: Double)?
     public let groupSize: Double?
+    /// The two hits farthest apart, whose distance is the group size.
+    public let widestPair: (Arrow, Arrow)?
     /// Which way to move the sight on each axis; nil when it is centred.
     public let vertical: Vertical?
     public let horizontal: Horizontal?
@@ -107,18 +112,21 @@ public struct SessionGroup: Sendable {
         arrows = shots.filter { !excluded.contains($0.number) }.map { shot in
             let offset = mark.offsetCM(x: shot.landingX, y: shot.landingY)
             let distance = (offset.x * offset.x + offset.y * offset.y).squareRoot()
-            return Arrow(number: shot.number, x: offset.x, y: offset.y, isMiss: distance > mark.faceRadiusCM)
+            return Arrow(number: shot.number, x: offset.x, y: offset.y, isMiss: distance > mark.faceRadiusCM,
+                         landingSeen: shot.landingSeen)
         }
         hits = arrows.filter { !$0.isMiss }
 
-        var widest: Double?
+        var widest: (size: Double, pair: (Arrow, Arrow))?
         for (index, a) in hits.enumerated() {
             for b in hits[(index + 1)...] {
                 let dx = a.x - b.x, dy = a.y - b.y
-                widest = max(widest ?? 0, (dx * dx + dy * dy).squareRoot())
+                let size = (dx * dx + dy * dy).squareRoot()
+                if size > widest?.size ?? -1 { widest = (size, (a, b)) }
             }
         }
-        groupSize = widest
+        groupSize = widest?.size
+        widestPair = widest?.pair
 
         guard !hits.isEmpty else {
             center = nil
@@ -133,5 +141,40 @@ public struct SessionGroup: Sendable {
         let deadZone = Self.centred * mark.faceSizeCM
         vertical = abs(y) <= deadZone ? nil : (y > 0 ? .up : .down)
         horizontal = abs(x) <= deadZone ? nil : (x > 0 ? .right : .left)
+    }
+}
+
+// MARK: - Wording
+
+extension SessionGroup {
+    /// How an archer corrects for where the group sits: a sighted bow moves
+    /// its sight towards the group; a bow shot without a sight aims away
+    /// from it instead.
+    public enum Correction: Sendable { case sight, aim }
+
+    /// The correction as an instruction: "Move sight down and right", or
+    /// "Aim a little higher and left". nil without hits; "Sight is centred"
+    /// or "Aim is centred" when neither axis needs a change.
+    public func instruction(for correction: Correction) -> String? {
+        guard center != nil else { return nil }
+        switch correction {
+        case .sight:
+            let moves = [vertical.map { $0 == .up ? "up" : "down" },
+                         horizontal.map { $0 == .right ? "right" : "left" }].compactMap { $0 }
+            return moves.isEmpty ? "Sight is centred" : "Move sight \(moves.joined(separator: " and "))"
+        case .aim:
+            // A group low and right needs aiming higher and to the left.
+            let moves = [vertical.map { $0 == .up ? "lower" : "higher" },
+                         horizontal.map { $0 == .right ? "left" : "right" }].compactMap { $0 }
+            return moves.isEmpty ? "Aim is centred" : "Aim a little \(moves.joined(separator: " and "))"
+        }
+    }
+
+    /// Decimal places worth showing for a measurement in whatever unit it
+    /// is shown in: one below 10, none from 10 up. A landing found from a
+    /// few pixels is not good to a millimetre on a big group.
+    public static func fractionDigits(forDisplaying value: Double) -> Int {
+        // Rounded to one place, 9.96 would read 10.0: show it as 10.
+        (abs(value) * 10).rounded() / 10 < 10 ? 1 : 0
     }
 }
