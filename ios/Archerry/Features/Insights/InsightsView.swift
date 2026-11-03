@@ -1,126 +1,54 @@
+import ArrowEngine
 import SwiftUI
 
+/// What the archer's sessions say about their shooting, worked out by
+/// `SessionInsights` from where the arrows landed and when they were shot.
+/// Each row leads with a plain sentence and follows with the numbers; the
+/// reasoning is in docs/insights-research.md.
 struct InsightsView: View {
-    @Environment(ShotStore.self) private var store
-    @State private var range: DateRange = .month
+    @Environment(ProfileSessionStore.self) private var sessionStore
+    @AppStorage("bowStyle") private var bowStyle = BowStyle.recurve.rawValue
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: Metrics.cardSpacing) {
-                    header
+            content
+                .navigationTitle("Insights")
+        }
+    }
 
-                    if store.shots.isEmpty {
-                        EmptyStateView(
-                            icon: "chart.xyaxis.line",
-                            title: "No insights yet",
-                            message: "Group size, hit rate and trends appear here once you have shots."
-                        )
-                        .padding(.top, 40)
-                    } else {
-                        HStack(spacing: Metrics.cardSpacing) {
-                            InsightTile(
-                                label: "Average Group Size",
-                                value: Format.distance(store.averageGroupSize(in: range)),
-                                delta: store.groupSizeDelta(in: range).map { value in
-                                    DeltaLabel(
-                                        value: value,
-                                        lowerIsBetter: true,
-                                        formatted: abs(value).formatted(.percent.precision(.fractionLength(0)))
-                                    )
-                                }
-                            )
-                            InsightTile(
-                                label: "Hit Rate (≤ \(Format.distance(5)))",
-                                value: Format.percent(store.hitRate(in: range)),
-                                delta: store.hitRateDelta(in: range).map { value in
-                                    DeltaLabel(
-                                        value: value,
-                                        lowerIsBetter: false,
-                                        formatted: abs(value).formatted(.percent.precision(.fractionLength(0)))
-                                    )
-                                }
-                            )
-                        }
-
-                        SectionCard(title: "Group Size Trend") {
-                            let points = store.groupSizeTrend(in: range)
-                            if points.count > 1 {
-                                TrendChart(points: points)
-                            } else {
-                                Text("Not enough shots in this range yet.")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(Palette.textSecondary)
-                                    .frame(maxWidth: .infinity, minHeight: 100)
-                            }
-                        }
-
-                        SectionCard(title: "Shot Distribution") {
-                            HStack(alignment: .center, spacing: 18) {
-                                HeatmapTargetView(shots: store.shots(in: range))
-                                    .frame(width: 150, height: 150)
-                                RingLegend(shares: store.distribution(in: range))
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-
-                        SectionCard(title: "Session Summary") {
-                            VStack(spacing: 12) {
-                                SummaryRow(
-                                    label: "Shots analysed",
-                                    value: "\(store.shots(in: range).count)"
-                                )
-                                SummaryRow(
-                                    label: "Tightest shot",
-                                    value: tightest.map { Format.distance($0.distanceFromCenter) } ?? "—"
-                                )
-                                SummaryRow(
-                                    label: "Average speed",
-                                    value: averageSpeed.map { "\(Int($0.rounded())) m/s" } ?? "—"
-                                )
-                                SummaryRow(
-                                    label: "Average flight time",
-                                    value: averageFlight.map { Format.seconds($0) } ?? "—"
-                                )
-                            }
-                        }
-                    }
-                }
-                .screenPadding()
-                .padding(.bottom, 44)
+    @ViewBuilder
+    private var content: some View {
+        let insights = SessionInsights(sessions: sessionStore.sessions.compactMap { session in
+            session.shots.map { SessionInsights.Session(date: session.date, shots: $0, mark: session.target) }
+        })
+        if insights.hasMarkedSessions {
+            List {
+                PlacementSection(finding: insights.placement, hasSight: hasSight)
+                GroupTrendSection(finding: insights.groupTrend)
+                GroupShapeSection(finding: insights.shape)
+                ScoreSection(finding: insights.score)
+                FliersSection(finding: insights.fliers)
+                FadeSection(finding: insights.fade)
+                TempoSection(finding: insights.tempo)
+                VolumeSection(finding: insights.volume)
+                DataQualitySection(finding: insights.dataQuality)
             }
-            .background(Palette.background)
-            .scrollIndicators(.hidden)
-            .toolbar(.hidden, for: .navigationBar)
+            .listStyle(.insetGrouped)
+        } else {
+            ContentUnavailableView {
+                Label("No Insights Yet", systemImage: "scope")
+            } description: {
+                Text("Mark the target on a session in My Shots to see insights.")
+            }
         }
     }
 
-    private var header: some View {
-        HStack {
-            Text("Insights")
-                .font(.screenTitle)
-                .foregroundStyle(Palette.textPrimary)
-            Spacer()
-            RangeMenu(range: $range)
+    /// Barebow and Traditional bows are aimed without a sight.
+    private var hasSight: Bool {
+        switch BowStyle(rawValue: bowStyle) {
+        case .barebow, .traditional: false
+        default: true
         }
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-    }
-
-    private var tightest: Shot? {
-        store.shots(in: range).min { $0.distanceFromCenter < $1.distanceFromCenter }
-    }
-
-    private var averageSpeed: Double? {
-        let shots = store.shots(in: range)
-        guard !shots.isEmpty else { return nil }
-        return shots.reduce(0) { $0 + $1.speed } / Double(shots.count)
-    }
-
-    private var averageFlight: Double? {
-        let shots = store.shots(in: range)
-        guard !shots.isEmpty else { return nil }
-        return shots.reduce(0) { $0 + $1.flightTime } / Double(shots.count)
     }
 }
 
@@ -129,19 +57,14 @@ struct SummaryRow: View {
     let value: String
 
     var body: some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 14))
-                .foregroundStyle(Palette.textSecondary)
-            Spacer()
+        LabeledContent(label) {
             Text(value)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Palette.textPrimary)
                 .monospacedDigit()
         }
     }
 }
 
 #Preview {
-    InsightsView().environment(ShotStore())
+    InsightsView()
+        .environment(ProfileSessionStore())
 }

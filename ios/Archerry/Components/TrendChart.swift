@@ -1,127 +1,65 @@
+import Charts
 import SwiftUI
 
-/// Minimal line chart: mint line, dot per sample, y ticks on the left and
-/// a handful of date labels underneath. Matches the Insights card in the design.
+/// A line per measure across sessions, oldest on the left. Sessions are
+/// spaced evenly rather than by date, so several on one day stay apart.
+/// The first measure is drawn in the accent, the others in grey.
 struct TrendChart: View {
-    let points: [TrendPoint]
-    var yTicks: Int = 4
-    var lineColor: Color = Palette.accent
+    struct Point: Identifiable, Hashable {
+        /// The session's place in the run, from 0.
+        var index: Int
+        var date: Date
+        /// Already in the unit the chart is labelled with.
+        var value: Double
+        var series: String
 
-    private var values: [Double] { points.map(\.value) }
-
-    private var upperBound: Double {
-        let maxValue = values.max() ?? 1
-        // Round up to a multiple of the tick count so every label is a
-        // whole number and the gridlines land on them.
-        let divisions = Double(yTicks - 1)
-        return max(divisions, (maxValue / divisions).rounded(.up) * divisions)
+        var id: String { "\(series)-\(index)" }
     }
+
+    let points: [Point]
+    /// The measures in order of importance.
+    let series: [String]
+    /// What the values are in, such as "cm".
+    let unit: String
+
+    private var dates: [Int: Date] {
+        Dictionary(points.map { ($0.index, $0.date) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var lastIndex: Int { points.map(\.index).max() ?? 0 }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            yAxis
-            VStack(spacing: 6) {
-                plot
-                xAxis
-            }
+        Chart(points) { point in
+            LineMark(x: .value("Session", point.index), y: .value(unit, point.value))
+                .foregroundStyle(by: .value("Measure", point.series))
+                .interpolationMethod(.linear)
+            PointMark(x: .value("Session", point.index), y: .value(unit, point.value))
+                .foregroundStyle(by: .value("Measure", point.series))
+                .symbolSize(24)
+                .accessibilityLabel("\(point.series), \(point.date.formatted(date: .abbreviated, time: .omitted))")
+                .accessibilityValue("\(point.value.formatted(.number.precision(.fractionLength(1)))) \(unit)")
         }
-        .frame(height: 140)
-    }
-
-    private var yAxis: some View {
-        VStack(alignment: .trailing) {
-            ForEach(0..<yTicks, id: \.self) { index in
-                let value = upperBound - (upperBound / Double(yTicks - 1)) * Double(index)
-                Text(value.formatted(.number.precision(.fractionLength(0))))
-                    .font(.system(size: 10))
-                    .foregroundStyle(Palette.textTertiary)
-                if index < yTicks - 1 { Spacer(minLength: 0) }
-            }
-        }
-        .frame(width: 16, height: 110, alignment: .trailing)
-        .padding(.bottom, 0)
-    }
-
-    private var plot: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let positions = normalizedPositions(width: w, height: h)
-
-            ZStack {
-                // Faint baseline grid.
-                ForEach(0..<yTicks, id: \.self) { index in
-                    let y = h / Double(yTicks - 1) * Double(index)
-                    Path { path in
-                        path.move(to: CGPoint(x: 0, y: y))
-                        path.addLine(to: CGPoint(x: w, y: y))
-                    }
-                    .stroke(Palette.sceneGrid, lineWidth: 1)
-                }
-
-                if positions.count > 1 {
-                    Path { path in
-                        path.addLines(positions)
-                    }
-                    .stroke(
-                        lineColor,
-                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
-                    )
-
-                    ForEach(Array(positions.enumerated()), id: \.offset) { _, point in
-                        Circle()
-                            .fill(lineColor)
-                            .frame(width: 5, height: 5)
-                            .position(point)
+        .chartForegroundStyleScale(domain: series, range: series.indices.map { $0 == 0 ? Palette.accent : Color.secondary })
+        .chartXScale(domain: 0...max(lastIndex, 1))
+        .chartXAxis {
+            AxisMarks(values: labelledIndices) { value in
+                AxisGridLine()
+                AxisValueLabel {
+                    if let index = value.as(Int.self), let date = dates[index] {
+                        Text(date, format: .dateTime.month(.abbreviated).day())
                     }
                 }
             }
         }
-        .frame(height: 110)
+        .chartYAxisLabel(unit)
+        .chartLegend(position: .bottom, alignment: .leading)
+        .frame(height: 180)
     }
 
-    private var xAxis: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(dateLabels.enumerated()), id: \.offset) { index, label in
-                Text(label)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Palette.textTertiary)
-                    .frame(maxWidth: .infinity, alignment: alignment(for: index, of: dateLabels.count))
-            }
-        }
+    /// The first and last sessions and up to two between.
+    private var labelledIndices: [Int] {
+        guard lastIndex > 0 else { return [0] }
+        let wanted = min(4, lastIndex + 1)
+        return (0..<wanted).map { Int((Double($0) * Double(lastIndex) / Double(wanted - 1)).rounded()) }
     }
-
-    private func alignment(for index: Int, of count: Int) -> Alignment {
-        if index == 0 { return .leading }
-        if index == count - 1 { return .trailing }
-        return .center
-    }
-
-    private var dateLabels: [String] {
-        guard points.count > 1 else { return points.map { Self.dayFormatter.string(from: $0.date) } }
-        let wanted = min(5, points.count)
-        let step = Double(points.count - 1) / Double(wanted - 1)
-        return (0..<wanted).map { index in
-            let point = points[Int((Double(index) * step).rounded())]
-            return Self.dayFormatter.string(from: point.date)
-        }
-    }
-
-    private func normalizedPositions(width: CGFloat, height: CGFloat) -> [CGPoint] {
-        guard !points.isEmpty else { return [] }
-        let stepX = points.count > 1 ? width / CGFloat(points.count - 1) : width
-        return points.enumerated().map { index, point in
-            let ratio = upperBound > 0 ? point.value / upperBound : 0
-            return CGPoint(
-                x: CGFloat(index) * stepX,
-                y: height - CGFloat(min(max(ratio, 0), 1)) * height
-            )
-        }
-    }
-
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMM d"
-        return formatter
-    }()
 }
