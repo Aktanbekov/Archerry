@@ -56,12 +56,7 @@ struct AnalyzingView: View {
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
-                                Button(action: onDone) {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundStyle(Palette.textPrimary)
-                                }
-                                .accessibilityLabel("Cancel")
+                                Button("Cancel", action: onDone)
                             }
                         }
                 }
@@ -77,23 +72,16 @@ struct AnalyzingView: View {
     private var content: some View {
         switch phase {
         case .failed(let failure):
-            VStack(spacing: 12) {
-                Spacer()
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 38, weight: .light))
-                    .foregroundStyle(Palette.textSecondary)
-                Text(failure.errorDescription ?? "")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Palette.textPrimary)
+            ContentUnavailableView {
+                Label(failure.errorDescription ?? "", systemImage: "exclamationmark.triangle")
+            } description: {
                 Text(failure.recoverySuggestion ?? "")
-                    .font(.system(size: 15))
-                    .foregroundStyle(Palette.textSecondary)
-                    .multilineTextAlignment(.center)
-                Spacer()
-                SecondaryButton(title: "Close", action: onDone)
+            } actions: {
+                Button("Close", action: onDone)
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .tint(Palette.accent)
             }
-            .screenPadding()
-            .padding(.bottom, 24)
         default:
             VStack(spacing: 0) {
                 poster
@@ -103,14 +91,17 @@ struct AnalyzingView: View {
 
                 VStack(spacing: 14) {
                     ThinProgressBar(value: progress, height: 6)
+                        .accessibilityLabel(status)
                     VStack(spacing: 4) {
                         Text(status)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(Palette.textPrimary)
+                            .monospacedDigit()
                         Text("Archerry follows each arrow through the air, frame by frame, to where it lands.")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Palette.textTertiary)
+                            .font(.footnote)
+                            .foregroundStyle(Palette.textSecondary)
                             .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .screenPadding()
@@ -126,15 +117,16 @@ struct AnalyzingView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Metrics.tileRadius, style: .continuous))
             } else {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: Metrics.tileRadius, style: .continuous)
                     .fill(Palette.surfaceElevated)
                     .overlay(
                         Image(systemName: "film")
-                            .font(.system(size: 34, weight: .light))
-                            .foregroundStyle(Palette.textTertiary)
+                            .font(.largeTitle)
+                            .foregroundStyle(Palette.textSecondary)
                     )
+                    .accessibilityHidden(true)
             }
         }
     }

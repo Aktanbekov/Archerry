@@ -8,9 +8,12 @@ enum AuthMode: String, Identifiable {
     var id: String { rawValue }
 }
 
+/// Signing in or creating an account, with Apple, Google or email. Optional:
+/// "Not now" closes it and the app works the same.
 struct AuthView: View {
     @Environment(AuthService.self) private var auth
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var mode: AuthMode
     @State private var firstName = ""
@@ -26,77 +29,80 @@ struct AuthView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 24) {
-                    ArcherryLogo(size: 88)
-                        .padding(.top, 18)
-
-                    VStack(spacing: 7) {
-                        Text(mode == .signIn ? "Welcome back" : "Create your account")
-                            .font(.system(size: 30, weight: .bold))
-                            .foregroundStyle(Palette.textPrimary)
-
+            Form {
+                Section {
+                    VStack(spacing: 16) {
+                        ArcherryLogo(size: 64)
                         Text(mode == .signIn
-                             ? "Sign in to keep your shots and progress together."
-                             : "Save your analysis and access it across devices.")
-                            .font(.system(size: 15))
-                            .multilineTextAlignment(.center)
+                             ? "Sign in to keep your sessions with your Archerry account. They stay on this phone."
+                             : "Create an account to keep your sessions with it. They stay on this phone.")
+                            .font(.subheadline)
                             .foregroundStyle(Palette.textSecondary)
-                    }
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
 
+                        SignInWithAppleButton(.continue) { request in
+                            auth.prepareAppleRequest(request)
+                        } onCompletion: { result in
+                            Task { await auth.completeAppleSignIn(result) }
+                        }
+                        .signInWithAppleButtonStyle(colorScheme == .dark ? .white : .black)
+                        .frame(height: 50)
+                        .clipShape(Capsule())
+                        // The style is fixed when the button is made, so it is
+                        // rebuilt when the appearance changes.
+                        .id(colorScheme)
+                        .disabled(auth.isWorking)
+
+                        GoogleSignInButton {
+                            focusedField = nil
+                            Task { await auth.signInWithGoogle() }
+                        }
+                        .disabled(auth.isWorking)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
+                }
+
+                Section {
                     SegmentedControl(
                         options: [AuthMode.signIn, .createAccount],
                         title: { $0 == .signIn ? "Sign In" : "Create Account" },
                         selection: $mode
                     )
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
 
-                    VStack(spacing: 12) {
-                        if mode == .createAccount {
-                            AuthTextField(
-                                title: "First name",
-                                systemImage: "person",
-                                text: $firstName,
-                                contentType: .givenName,
-                                isSecure: false
-                            )
+                Section {
+                    if mode == .createAccount {
+                        TextField("First name", text: $firstName)
+                            .textContentType(.givenName)
                             .textInputAutocapitalization(.words)
                             .focused($focusedField, equals: .firstName)
                             .submitLabel(.next)
                             .onSubmit { focusedField = .lastName }
 
-                            AuthTextField(
-                                title: "Last name",
-                                systemImage: "person",
-                                text: $lastName,
-                                contentType: .familyName,
-                                isSecure: false
-                            )
+                        TextField("Last name", text: $lastName)
+                            .textContentType(.familyName)
                             .textInputAutocapitalization(.words)
                             .focused($focusedField, equals: .lastName)
                             .submitLabel(.next)
                             .onSubmit { focusedField = .email }
-                        }
+                    }
 
-                        AuthTextField(
-                            title: "Email",
-                            systemImage: "envelope",
-                            text: $email,
-                            contentType: .emailAddress,
-                            isSecure: false
-                        )
+                    TextField("Email", text: $email)
+                        .textContentType(.emailAddress)
                         .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .keyboardType(.emailAddress)
                         .focused($focusedField, equals: .email)
                         .submitLabel(.next)
                         .onSubmit { focusedField = .password }
 
-                        AuthTextField(
-                            title: "Password",
-                            systemImage: "lock",
-                            text: $password,
-                            contentType: mode == .signIn ? .password : .newPassword,
-                            isSecure: true
-                        )
+                    SecureField("Password", text: $password)
+                        .textContentType(mode == .signIn ? .password : .newPassword)
                         .focused($focusedField, equals: .password)
                         .submitLabel(mode == .signIn ? .go : .next)
                         .onSubmit {
@@ -107,120 +113,61 @@ struct AuthView: View {
                             }
                         }
 
-                        if mode == .createAccount {
-                            AuthTextField(
-                                title: "Confirm password",
-                                systemImage: "lock.fill",
-                                text: $confirmPassword,
-                                contentType: .newPassword,
-                                isSecure: true
-                            )
+                    if mode == .createAccount {
+                        SecureField("Confirm password", text: $confirmPassword)
+                            .textContentType(.newPassword)
                             .focused($focusedField, equals: .confirmPassword)
                             .submitLabel(.go)
                             .onSubmit(submitEmailForm)
-                        }
                     }
-
-                    if mode == .signIn {
-                        Button("Forgot password?") {
-                            focusedField = nil
-                            Task { await auth.sendPasswordReset(to: normalizedEmail) }
-                        }
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Palette.accent)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-
+                } footer: {
                     if let message = auth.errorMessage ?? auth.configurationMessage {
                         AuthMessage(text: message, isError: true)
                     } else if let message = auth.noticeMessage {
                         AuthMessage(text: message, isError: false)
                     }
+                }
 
-                    Button(action: submitEmailForm) {
-                        Group {
-                            if auth.isWorking {
-                                ProgressView().tint(.black)
-                            } else {
-                                Text(mode == .signIn ? "Sign In" : "Create Account")
-                            }
-                        }
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(Palette.onAccent)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .background(Palette.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Section {
+                    PrimaryButton(title: mode == .signIn ? "Sign In" : "Create Account") {
+                        submitEmailForm()
                     }
-                    .buttonStyle(PressableButtonStyle())
                     .disabled(auth.isWorking)
-
-                    HStack(spacing: 12) {
-                        Rectangle().fill(Palette.stroke).frame(height: 1)
-                        Text("OR")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Palette.textTertiary)
-                        Rectangle().fill(Palette.stroke).frame(height: 1)
+                    .overlay(alignment: .trailing) {
+                        if auth.isWorking {
+                            ProgressView()
+                                .tint(Palette.onAccent)
+                                .padding(.trailing, 20)
+                        }
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
 
-                    VStack(spacing: 12) {
-                        Button {
+                    if mode == .signIn {
+                        Button("Forgot Password?") {
                             focusedField = nil
-                            Task { await auth.signInWithGoogle() }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Text("G")
-                                    .font(.system(size: 18, weight: .bold))
-                                    .foregroundStyle(Color(hex: 0x4285F4))
-                                Text("Continue with Google")
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(Palette.textPrimary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .background(Palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(Palette.stroke, lineWidth: 1)
-                            )
+                            Task { await auth.sendPasswordReset(to: normalizedEmail) }
                         }
-                        .buttonStyle(PressableButtonStyle())
-                        .disabled(auth.isWorking)
-
-                        SignInWithAppleButton(.continue) { request in
-                            auth.prepareAppleRequest(request)
-                        } onCompletion: { result in
-                            Task { await auth.completeAppleSignIn(result) }
-                        }
-                        .signInWithAppleButtonStyle(.white)
-                        .frame(height: 52)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .disabled(auth.isWorking)
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity)
+                        .listRowBackground(Color.clear)
                     }
-
+                } footer: {
                     Text(LocalizedStringKey(
                         "By continuing, you agree to the [Terms of Use](\(LegalLinks.termsOfUse)) and Archerry’s [Privacy Policy](\(LegalLinks.privacyPolicy))."
                     ))
-                        .font(.system(size: 12))
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(Palette.textTertiary)
-                        .tint(Palette.accent)
-                        .padding(.bottom, 24)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
                 }
-                .screenPadding()
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(Palette.background.ignoresSafeArea())
+            .navigationTitle(mode == .signIn ? "Sign In" : "Create Account")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Palette.textPrimary)
-                            .frame(width: 34, height: 34)
-                            .background(Palette.surfaceElevated, in: Circle())
-                    }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Not Now") { dismiss() }
                 }
             }
             .onChange(of: mode) {
@@ -231,6 +178,7 @@ struct AuthView: View {
             .onChange(of: auth.isAuthenticated) {
                 if auth.isAuthenticated { dismiss() }
             }
+            .onDisappear { auth.clearMessages() }
         }
     }
 
@@ -280,6 +228,40 @@ struct AuthView: View {
     }
 }
 
+/// "Continue with Google" drawn to Google's sign-in branding: the full-colour
+/// G on a white button with a grey outline in light mode, on near-black
+/// with a lighter outline in dark mode, matched in size to Apple's button.
+struct GoogleSignInButton: View {
+    var action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image("GoogleLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 18, height: 18)
+                    .accessibilityHidden(true)
+                Text("Continue with Google")
+                    .font(.body.weight(.medium))
+                    .multilineTextAlignment(.center)
+            }
+            .foregroundStyle(Color(hex: colorScheme == .dark ? 0xE3E3E3 : 0x1F1F1F))
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(Color(hex: colorScheme == .dark ? 0x131314 : 0xFFFFFF), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(Color(hex: colorScheme == .dark ? 0x8E918F : 0x747775), lineWidth: 1)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressableButtonStyle())
+    }
+}
+
+/// A plain text field row. `systemImage` is kept for older call sites; the
+/// row reads as a system form field without it.
 struct AuthTextField: View {
     let title: String
     let systemImage: String
@@ -288,50 +270,30 @@ struct AuthTextField: View {
     let isSecure: Bool
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: systemImage)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(Palette.textSecondary)
-                .frame(width: 20)
-
-            Group {
-                if isSecure {
-                    SecureField(title, text: $text)
-                } else {
-                    TextField(title, text: $text)
-                }
+        Group {
+            if isSecure {
+                SecureField(title, text: $text)
+            } else {
+                TextField(title, text: $text)
             }
-            .textContentType(contentType)
-            .font(.system(size: 16))
-            .foregroundStyle(Palette.textPrimary)
         }
-        .padding(.horizontal, 16)
-        .frame(height: 54)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Palette.stroke, lineWidth: 1)
-        )
+        .textContentType(contentType)
+        .frame(minHeight: 44)
     }
 }
 
+/// An error or confirmation from signing in, said in words and with a
+/// symbol, not colour alone.
 struct AuthMessage: View {
     let text: String
     let isError: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 9) {
-            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-            Text(text)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .font(.system(size: 13))
-        .foregroundStyle(isError ? Palette.negative : Palette.positive)
-        .padding(12)
-        .background(
-            (isError ? Palette.negative : Palette.positive).opacity(0.1),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
+        Label(text, systemImage: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+            .font(.footnote)
+            .foregroundStyle(isError ? Palette.negative : Palette.positive)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
     }
 }
 

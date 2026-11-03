@@ -44,72 +44,68 @@ struct SetupGuideView: View {
     var onClose: () -> Void
     var onSettings: () -> Void
     var onContinue: () -> Void
+    @ScaledMetric(relativeTo: .subheadline) private var tipIconWidth: CGFloat = 22
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                RoundIconButton(systemImage: "xmark", label: "Close", action: onClose)
-                SegmentedControl(options: CameraMount.allCases, title: \.rawValue, selection: $mount)
-                RoundIconButton(systemImage: "gearshape", label: "Settings", action: onSettings)
-            }
-            .padding(.top, 8)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    SegmentedControl(options: CameraMount.allCases, title: \.rawValue, selection: $mount)
 
-            RangeDiagram(mount: mount)
-                .frame(height: 300)
-                .card()
-                .padding(.top, 20)
+                    RangeDiagram(mount: mount)
+                        .frame(height: 300)
+                        .card()
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text(mount.instruction)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Palette.textPrimary)
-                Text(mount.detail)
-                    .font(.system(size: 15))
-                    .foregroundStyle(Palette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 20)
-            .animation(.none, value: mount)
-
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(mount.tips, id: \.text) { tip in
-                    HStack(spacing: 12) {
-                        Image(systemName: tip.icon)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Palette.accent)
-                            .frame(width: 22)
-                        Text(tip.text)
-                            .font(.system(size: 14))
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(mount.instruction)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Palette.textPrimary)
+                        Text(mount.detail)
+                            .font(.subheadline)
                             .foregroundStyle(Palette.textSecondary)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .animation(.none, value: mount)
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(mount.tips, id: \.text) { tip in
+                            Label {
+                                Text(tip.text)
+                                    .foregroundStyle(Palette.textPrimary)
+                            } icon: {
+                                Image(systemName: tip.icon)
+                                    .foregroundStyle(Palette.accent)
+                                    .frame(width: tipIconWidth)
+                            }
+                            .font(.subheadline)
+                        }
+                    }
+                }
+                .screenPadding()
+                .padding(.vertical, 12)
+            }
+            .background(Palette.background)
+            .navigationTitle("Set Up the Camera")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", action: onClose)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: onSettings) {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("Settings")
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 20)
-
-            Spacer(minLength: 16)
-
-            HStack {
-                Text("Next: frame the target")
-                    .font(.system(size: 14))
-                    .foregroundStyle(Palette.textTertiary)
-                Spacer()
-                Button(action: onContinue) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 26, weight: .semibold))
-                        .foregroundStyle(Palette.onAccent)
-                        .frame(width: 72, height: 72)
-                        .background(Palette.accent, in: Circle())
-                        .shadow(color: Palette.accent.opacity(0.35), radius: 12, y: 4)
-                }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("Camera is in place")
+            .safeAreaInset(edge: .bottom) {
+                PrimaryButton(title: "Next: Frame the Target", action: onContinue)
+                    .accessibilityHint("The camera is in place")
+                    .screenPadding()
+                    .padding(.vertical, 8)
+                    .background(Palette.background)
             }
-            .padding(.bottom, 12)
         }
-        .screenPadding()
-        .background(Palette.background.ignoresSafeArea())
     }
 }
 
@@ -168,25 +164,27 @@ struct RangeDiagram: View {
                 label("Shooting line", at: CGPoint(x: 0.19 * w, y: lineY + 0.05 * h))
 
                 Image(systemName: "figure.archery")
-                    .font(.system(size: 30, weight: .regular))
+                    .font(.title)
                     .foregroundStyle(Palette.textPrimary)
                     .position(x: 0.43 * w, y: lineY + 0.06 * h)
 
                 Image(systemName: mount == .tripod ? "camera.fill" : "hand.raised.fill")
-                    .font(.system(size: 22, weight: .semibold))
+                    .font(.title3.weight(.semibold))
                     .foregroundStyle(Color.white)
                     .position(camera)
                     .animation(.easeInOut(duration: 0.2), value: mount)
             }
         }
         .padding(8)
+        // The drawing has a fixed size, so its labels stop growing early.
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Diagram: the camera goes behind the shooting line, a step to the side of the archer, facing the target.")
     }
 
     private func label(_ text: String, at point: CGPoint) -> some View {
         Text(text)
-            .font(.system(size: 11, weight: .medium))
+            .font(.caption.weight(.medium))
             .foregroundStyle(Palette.textSecondary)
             .fixedSize()
             .position(point)
@@ -203,12 +201,13 @@ struct RoundIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 18, weight: .semibold))
+                .font(.title3.weight(.semibold))
                 .foregroundStyle(overVideo ? .white : Palette.textPrimary)
                 .frame(width: 48, height: 48)
                 .background(overVideo ? Color.black.opacity(0.55) : Palette.surfaceElevated, in: Circle())
         }
         .buttonStyle(PressableButtonStyle())
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .accessibilityLabel(label)
     }
 }

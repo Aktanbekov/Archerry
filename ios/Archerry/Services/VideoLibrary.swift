@@ -3,15 +3,12 @@ import Observation
 import Photos
 import UIKit
 
-/// One entry in the video grid. Backed by a `PHAsset` when the library is
-/// readable, and by a generated placeholder otherwise so the grid still works.
+/// One entry in the video grid, backed by a `PHAsset`.
 struct VideoItem: Identifiable, Hashable {
     let id: String
     let duration: TimeInterval
     let assetIdentifier: String?
     var thumbnail: UIImage?
-
-    var isPlaceholder: Bool { assetIdentifier == nil }
 
     var durationText: String {
         let total = Int(duration.rounded())
@@ -25,30 +22,37 @@ final class VideoLibrary {
     private(set) var items: [VideoItem] = []
     private(set) var authorization: PHAuthorizationStatus = .notDetermined
     private(set) var isLoading = false
+    /// Set once the first load has finished, so an empty grid can say there
+    /// are no videos rather than look like it is still loading.
+    private(set) var hasLoaded = false
+
+    var canRead: Bool { authorization == .authorized || authorization == .limited }
 
     private let imageManager = PHCachingImageManager()
 
-    var usesPlaceholders: Bool { items.first?.isPlaceholder ?? true }
-
     func load(limit: Int = 60) async {
-        // Show something immediately: the grid should never sit on a spinner
-        // while the system decides whether to ask about photo access.
-        if items.isEmpty {
-            items = Self.placeholderItems()
-        }
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            hasLoaded = true
+        }
 
         authorization = await Self.resolveAuthorization()
 
-        guard authorization == .authorized || authorization == .limited else { return }
+        guard canRead else {
+            items = []
+            return
+        }
 
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.fetchLimit = limit
         let result = PHAsset.fetchAssets(with: .video, options: options)
 
-        guard result.count > 0 else { return }
+        guard result.count > 0 else {
+            items = []
+            return
+        }
 
         var fetched: [VideoItem] = []
         result.enumerateObjects { asset, _, _ in
@@ -66,8 +70,8 @@ final class VideoLibrary {
     }
 
     /// The authorization prompt can hang (notably on a simulator whose TCC
-    /// daemon never answers), so give up after a few seconds and carry on
-    /// with sample clips rather than leaving the picker stuck.
+    /// daemon never answers), so give up after a few seconds and say access
+    /// was not given rather than leave the picker stuck.
     private static func resolveAuthorization(timeout: TimeInterval = 4) async -> PHAuthorizationStatus {
         let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard current == .notDetermined else { return current }
@@ -112,18 +116,6 @@ final class VideoLibrary {
             }
         }
     }
-
-    /// Stand-ins so the picker is demonstrable without a photo library.
-    fileprivate static func placeholderItems(count: Int = 18) -> [VideoItem] {
-        (0..<count).map { index in
-            VideoItem(
-                id: "placeholder-\(index)",
-                duration: [8, 13, 18, 24].map(Double.init)[index % 4],
-                assetIdentifier: nil,
-                thumbnail: nil
-            )
-        }
-    }
 }
 
 // MARK: - Albums
@@ -137,13 +129,7 @@ struct AlbumSummary: Identifiable, Hashable {
 extension VideoLibrary {
     /// User albums that contain at least one video.
     func loadAlbums() async -> [AlbumSummary] {
-        guard authorization == .authorized || authorization == .limited else {
-            return [
-                AlbumSummary(id: "placeholder-recents", title: "Recents", count: 18),
-                AlbumSummary(id: "placeholder-training", title: "Training", count: 9),
-                AlbumSummary(id: "placeholder-comps", title: "Competitions", count: 4)
-            ]
-        }
+        guard canRead else { return [] }
 
         let options = PHFetchOptions()
         let userAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: options)
@@ -166,8 +152,14 @@ extension VideoLibrary {
 
     /// Replaces the grid contents with the videos in one album.
     func load(album: AlbumSummary) async {
-        guard authorization == .authorized || authorization == .limited else {
-            items = Self.placeholderItems()
+        isLoading = true
+        defer {
+            isLoading = false
+            hasLoaded = true
+        }
+        authorization = await Self.resolveAuthorization()
+        guard canRead else {
+            items = []
             return
         }
 
@@ -176,7 +168,7 @@ extension VideoLibrary {
             options: nil
         )
         guard let collection = collections.firstObject else {
-            items = Self.placeholderItems()
+            items = []
             return
         }
 
@@ -196,7 +188,7 @@ extension VideoLibrary {
                 )
             )
         }
-        items = fetched.isEmpty ? Self.placeholderItems() : fetched
+        items = fetched
         await loadThumbnails(for: result)
     }
 }

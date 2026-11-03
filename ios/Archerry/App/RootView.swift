@@ -11,9 +11,8 @@ struct RootView: View {
     var body: some View {
         ZStack {
             if !auth.isReady {
-                Palette.background.ignoresSafeArea()
+                Color(uiColor: .systemBackground).ignoresSafeArea()
                 ProgressView()
-                    .tint(Palette.accent)
             } else if hasOnboarded || auth.isAuthenticated {
                 MainTabView()
                     .transition(.opacity)
@@ -30,7 +29,7 @@ struct RootView: View {
             sessionStore.setUser(id)
             if id != nil { hasOnboarded = true }
         }
-        .fullScreenCover(item: $authMode) { mode in
+        .sheet(item: $authMode) { mode in
             AuthView(mode: mode)
         }
     }
