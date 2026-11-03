@@ -172,10 +172,12 @@ void ae_stats(const AEEngine *engine, AEStats *out) {
     out->candidates_ms = s.candidates_ms;
     out->finder_ms = s.finder_ms;
     out->most_delayed = s.most_delayed;
+    out->candidates_full = engine->engine.candidates_full() ? 1 : 0;
 }
 
 int ae_find_flights(AEEngine *engine, const double *sounds, int count) {
     if (engine == nullptr || engine->config.pass != 1) return -1;
+    if (engine->engine.candidates_full()) return -2;
     try {
         std::vector<double> heard;
         if (sounds != nullptr) heard.assign(sounds, sounds + std::max(0, count));
@@ -184,6 +186,14 @@ int ae_find_flights(AEEngine *engine, const double *sounds, int count) {
     } catch (const std::exception &) {
         return -1;
     }
+}
+
+int ae_candidates_full(const AEEngine *engine) {
+    return engine != nullptr && engine->engine.candidates_full() ? 1 : 0;
+}
+
+void ae_set_candidate_limit(AEEngine *engine, size_t blobs) {
+    if (engine) engine->engine.set_candidate_limit(blobs);
 }
 
 int ae_give_flights(const AEEngine *from, AEEngine *to) {

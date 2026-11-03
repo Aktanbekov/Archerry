@@ -8,6 +8,6 @@ namespace archerry {
 // moved on; `git log` / `git diff` against these blobs shows what to mirror.
 constexpr const char* kPortOfPython = "93e62619b62462f253258e47aaecf0233e23dd91";
 constexpr const char* kPortOfCandidates = "159ab198cf68e9e0d97931774f4304795c068b60";
-constexpr const char* kPortOfFinder = "776ae20927c5dcf9c0e482014b000a26fc8b2429";
+constexpr const char* kPortOfFinder = "2b6ffb27bd658f6780a4b00fde4db1aa4200f907";
 
 }  // namespace archerry

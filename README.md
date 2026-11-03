@@ -11,11 +11,14 @@ whether groups are tightening over time.
 | `ios/` | The iPhone app — SwiftUI, follows system appearance, portrait. See [ios/README.md](ios/README.md). |
 | `docs/` | Architecture and cost notes. |
 
-The two halves are meant to meet at the report JSON that `--report` emits.
-The app does not request one yet. On the phone it finds shots by their sound
-(`ShotSoundDetector`). While it records, it also finds where each arrow
-landed without the tracker. It compares frames of the target from before
-each shot with frames from after it (`LandingFinder`, `TargetWatch`).
+The phone runs the same tracker, ported to C++ on the same OpenCV
+(`ios/ArrowEngine`), on recordings and uploads; sound is only a hint. Both
+write the same report JSON (`--report`), and `tracker/port_parity.py` checks
+that they agree.
+
+The test videos (`session1.mp4`, `example_videos/`, `IMG_*.MOV`) are not in
+git. The scripts look for them in `$ARCHERRY_MEDIA`, else in
+`~/Code/code/archerry-media`, else in the repo root (`tracker/media.py`).
 
 ## Running the tracker
 
@@ -87,7 +90,7 @@ one with `--acquire trajectory` or `--acquire beam`.
 
 ### Shot regression
 
-`session1.mp4` (repo root, not in git) has 42 real shots, listed in
+`session1.mp4` (in the media folder, not in git) has 42 real shots, listed in
 `tracker/regression/session1_truth.json`. After any change to detection or
 tracking, run:
 
@@ -106,24 +109,6 @@ the total unchanged. Options:
 - `-v` lists every shot.
 - `--update-baseline` records a result that lost nothing. It refuses a
   regression unless `--force` is also given.
-
-### Landing check
-
-The phone's landing finder (`ios/Archerry/Services/LandingFinder.swift` and
-`TargetWatch.swift`) has its own check. It needs `swiftc` and `session1.mp4`:
-
-```bash
-.venv/bin/python tracker/landing_check.py
-```
-
-session1's own arrows rarely show where they land. So this draws synthetic
-arrows into its frames, landing at known places and moments, and runs the
-app's Swift code over them. It also runs the same frames with nothing drawn.
-There are two sets: the steady opening scene, and times across the whole clip
-in the region the guide ring watches. It takes under a minute and compares
-with `tracker/regression/session1_landing_baseline.json`. It exits 1 if fewer
-drawn arrows are found, or more false landings appear. `-v` lists every
-trial, and `--update-baseline` works as for the shot regression.
 
 ## Running the app
 

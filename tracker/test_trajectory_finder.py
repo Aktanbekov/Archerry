@@ -114,6 +114,25 @@ class TrajectoryFinderTest(unittest.TestCase):
         shots = self.shots(leaves + flight(30, (900, 200), [120, 100, 85, 70, 60]))
         self.assertEqual([30], [s["start_frame"] for s in shots])
 
+    def test_a_busy_frame_seeds_from_its_strongest_blobs_only(self):
+        # A hand-held walk through brush (IMG_0066) fills every frame with
+        # hundreds of seedable blobs; trying every triplet of them took more
+        # memory than a phone has. An arrow stronger than the clutter still
+        # seeds.
+        rng = np.random.default_rng(11)
+        clutter = [(f, x, y, 50.0, 60) for f in range(18, 30)
+                   for x, y in rng.uniform([0, 0], [1080, 1920], (150, 2))]
+        arrow = flight(20, (900, 200), [90] * 6)
+        cache = FakeCache(arrow + clutter)
+        cache.params = tf.PARAMS
+        seg = tf.Segment(cache, np.arange(1, 90))
+        self.assertEqual(tf.PARAMS["seed_max"], max(int(s.sum()) for s in seg.seedable))
+        arrow_seedable = [bool(seg.seedable[k][i]) for k, idx in enumerate(seg.index)
+                          for i, b in enumerate(idx) if cache.blobs["peak"][b] == 95]
+        self.assertEqual([True] * 7, arrow_seedable)
+        # This much clutter lends the flight a point or two of its own.
+        self.assertEqual([20], [s["start_frame"] for s in self.shots(arrow + clutter)])
+
     def test_faint_short_chain_needs_a_heard_release_once_releases_are_heard(self):
         strong = flight(10, (900, 200), [90] * 9)
         faint = flight(60, (900, 300), [80] * 5, peak=55.0)

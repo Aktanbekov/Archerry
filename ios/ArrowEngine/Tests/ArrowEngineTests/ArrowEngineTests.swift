@@ -46,4 +46,53 @@ final class ArrowEngineTests: XCTestCase {
         XCTAssertEqual(tracker.finish(), 0)
         XCTAssertEqual(tracker.stats.frames, 40)
     }
+
+    /// Frames with bright squares in new places every frame: motion
+    /// everywhere, as a hand-held walk through brush gives.
+    private func pushBusyFrames(to tracker: ArrowTracker, count: Int) {
+        var seed: UInt32 = 12345
+        func next() -> Int {
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return Int(seed >> 8)
+        }
+        for _ in 0..<count {
+            var frame = [UInt8](repeating: 90, count: 320 * 240)
+            for _ in 0..<20 {
+                let x = 10 + next() % 290, y = 10 + next() % 210
+                for dy in 0..<6 { for dx in 0..<6 { frame[(y + dy) * 320 + x + dx] = 200 } }
+            }
+            frame.withUnsafeBufferPointer { _ = tracker.push(luma: $0.baseAddress!, width: 320, height: 240, bytesPerRow: 320) }
+        }
+    }
+
+    func testAFullCandidateTableStopsTheFinderInsteadOfGrowing() {
+        let configuration = ArrowTracker.Configuration(fps: 30, stabilise: false, videoRange: false,
+                                                       acquire: .trajectory, pass: .candidates)
+        guard let roomy = ArrowTracker(configuration: configuration),
+              let full = ArrowTracker(configuration: configuration) else { return XCTFail("no engine") }
+        full.setCandidateLimit(50)
+        pushBusyFrames(to: roomy, count: 30)
+        pushBusyFrames(to: full, count: 30)
+        _ = roomy.finish()
+        _ = full.finish()
+        XCTAssertFalse(roomy.candidatesFull)
+        XCTAssertNotNil(roomy.findFlights(sounds: []))
+        XCTAssertTrue(full.candidatesFull)
+        XCTAssertTrue(full.stats.candidatesFull)
+        XCTAssertNil(full.findFlights(sounds: []))
+        XCTAssertEqual(full.stats.frames, 30)
+    }
+
+    func testALiveTrackerWithAFullTableKeepsTracking() {
+        guard let live = ArrowTracker(configuration: .init(fps: 30, stabilise: false, videoRange: false,
+                                                           acquire: .trajectory, pass: .live)) else {
+            return XCTFail("no engine")
+        }
+        live.setCandidateLimit(50)
+        pushBusyFrames(to: live, count: 30)
+        _ = live.finish()
+        XCTAssertTrue(live.stats.candidatesFull)
+        // Every frame was tracked; none waits for a finder that stopped.
+        XCTAssertEqual(live.stats.frames, 30)
+    }
 }

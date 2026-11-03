@@ -10,7 +10,8 @@ it. For each clip this reports whether the arrow was found, how far the
 reported landing is from its tip, and how many other shots were reported,
 and compares that with tracker/regression/landing_clips_baseline.json.
 
-The clips are example_videos/0908-1.mp4 to 0908-4.mp4 (not in git); the
+The clips are example_videos/0908-1.mp4 to 0908-4.mp4 in the media folder
+(not in git; see media.py); the
 truth is tracker/regression/landing_clips_truth.json.
 
 Usage:
@@ -31,9 +32,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+from media import media_path  # noqa: E402
 TRUTH = HERE / "regression" / "landing_clips_truth.json"
 BASELINE = HERE / "regression" / "landing_clips_baseline.json"
-CLIPS = ROOT / "example_videos"
+CLIPS = media_path("example_videos")
 # A reported flight is the clip's arrow when it starts no earlier than this
 # many seconds before the first flight frame, and no later than the impact.
 BEFORE_S = 0.25

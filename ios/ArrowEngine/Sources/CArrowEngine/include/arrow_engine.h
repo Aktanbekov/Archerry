@@ -83,6 +83,7 @@ typedef struct {
     double candidates_ms;     // of track_ms: gathering candidates (pass 1 or 2)
     double finder_ms;         // of track_ms: the live finder (pass 2)
     int most_delayed;         // pass 2: most frames waiting for the finder
+    int candidates_full;      // 1: the candidate table reached its limit (ae_candidates_full)
 } AEStats;
 
 AEEngine *ae_create(const AEConfig *config);
@@ -175,8 +176,19 @@ int ae_pipeline_queued(const AEPipeline *pipeline, int *most);
 /// Runs the trajectory finder over the candidates an engine with pass 1
 /// gathered (call after ae_finish), or loaded with ae_load_candidates.
 /// `sounds` are release times in seconds from the first frame (`count` of
-/// them; NULL for none). Returns the number of flights found, or -1.
+/// them; NULL for none). Returns the number of flights found, -2 if the
+/// candidate table filled up (ae_candidates_full), or -1.
 int ae_find_flights(AEEngine *engine, const double *sounds, int count);
+/// 1 once the candidate table (pass 1 or 2) holds as many blobs as the
+/// engine allows, a few million: a clip with that much motion everywhere
+/// (a hand-held walk through brush) would otherwise take more memory than
+/// a phone has. From then on the table takes nothing more: pass 1 cannot
+/// find flights (stop pushing, ae_find_flights returns -2), and pass 2
+/// finds no new ones. May be called from any thread, also on a pipeline's
+/// engine while frames are being pushed.
+int ae_candidates_full(const AEEngine *engine);
+/// Sets that limit, in blobs, before the first frame. For tests.
+void ae_set_candidate_limit(AEEngine *engine, size_t blobs);
 /// Gives the flights `from` found to `to`, an engine with acquire 1 and
 /// pass 0 that has not been pushed a frame yet. Returns the number given,
 /// or -1.

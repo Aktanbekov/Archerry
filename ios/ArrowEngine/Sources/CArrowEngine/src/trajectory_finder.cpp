@@ -1,6 +1,7 @@
 #include "trajectory_finder.hpp"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <map>
@@ -106,9 +107,19 @@ struct Segment {
         find_recurrence(params);
         for (size_t k = 0; k < points.size(); ++k) {
             std::vector<char> seeds(points[k].size());
+            std::vector<size_t> strong;
             for (size_t i = 0; i < points[k].size(); ++i) {
                 const CandidateBlob& blob = table.blobs[index[k][i]];
                 seeds[i] = !recurrent[k][i] && blob.peak >= params.seed_peak && blob.area >= params.seed_area;
+                if (seeds[i]) strong.push_back(i);
+            }
+            // Only the seed_max strongest seed: np.argsort(-peak,
+            // kind="stable"), so equal peaks keep blob order.
+            if (strong.size() > static_cast<size_t>(params.seed_max)) {
+                std::stable_sort(strong.begin(), strong.end(), [&](size_t a, size_t b) {
+                    return table.blobs[index[k][a]].peak > table.blobs[index[k][b]].peak;
+                });
+                for (size_t j = params.seed_max; j < strong.size(); ++j) seeds[strong[j]] = 0;
             }
             seedable.push_back(std::move(seeds));
         }
@@ -306,9 +317,10 @@ std::vector<Link> grow(const Segment& seg, std::vector<Link> chain, const Finder
 }
 
 // trajectory_finder.py: seeds. Triplets of seedable points, one per frame,
-// that line up, in numpy's order.
-std::vector<std::vector<Link>> seeds(const Segment& seg, const FinderParams& params) {
-    std::vector<std::vector<Link>> out;
+// that line up, handed to `visit` in numpy's order as they are found (a busy
+// segment has far too many to hold at once).
+template <class Visit>
+void seeds(const Segment& seg, const FinderParams& params, Visit&& visit) {
     const int n = static_cast<int>(seg.frame.size());
     const int gap = params.max_gap;
     std::vector<std::vector<int>> ids(n);
@@ -356,13 +368,12 @@ std::vector<std::vector<Link>> seeds(const Segment& seg, const FinderParams& par
                         const double tol = params.perp_px + params.perp_share * p.dist;
                         if (perp <= tol && ratio >= params.step_ratio_min && ratio <= params.step_ratio_max &&
                             along / dt2 >= params.seed_min_speed)
-                            out.push_back({{a, ids[a][p.i]}, {b, ids[b][p.j]}, {c, ids[c][q]}});
+                            visit(std::array<Link, 3>{{{a, ids[a][p.i]}, {b, ids[b][p.j]}, {c, ids[c][q]}}});
                     }
                 }
             }
         }
     }
-    return out;
 }
 
 // trajectory_finder.py: describe
@@ -462,12 +473,12 @@ std::vector<FoundFlight> all_flights(const CandidateTable& table, const FinderPa
             flight.scene = seg.scene;
             flights.push_back(std::move(flight));
         };
-        for (const std::vector<Link>& seed : seeds(seg, params)) {
-            if (std::all_of(seed.begin(), seed.end(), [&](const Link& l) { return grown.count(l) > 0; })) continue;
-            const std::vector<Link> chain = grow(seg, seed, params);
+        seeds(seg, params, [&](const std::array<Link, 3>& seed) {
+            if (std::all_of(seed.begin(), seed.end(), [&](const Link& l) { return grown.count(l) > 0; })) return;
+            const std::vector<Link> chain = grow(seg, std::vector<Link>(seed.begin(), seed.end()), params);
             grown.insert(chain.begin(), chain.end());
             add(chain, describe(seg, chain, table));
-        }
+        });
         // trajectory_finder.py: streak_flights. Single frames holding one long
         // thin streak, as fast arrows leave, scored like any flight.
         for (size_t k = 0; k < seg.index.size(); ++k) {

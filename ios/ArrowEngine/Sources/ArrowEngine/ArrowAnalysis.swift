@@ -34,10 +34,31 @@ public enum ArrowAnalysis {
         public var report: String
     }
 
-    public enum Failure: Error {
+    public enum Failure: Error, LocalizedError {
         case noVideo
         case unreadable
         case engine
+        /// The picture moves almost everywhere (a hand-held walk through
+        /// brush, a camera swung around), so much that the finder's
+        /// candidates would take more memory than the phone has
+        /// (`ArrowTracker.candidatesFull`).
+        case tooMuchMotion
+
+        public var errorDescription: String? {
+            switch self {
+            case .noVideo: return "This file has no picture"
+            case .unreadable: return "Couldn't read this video"
+            case .engine: return "Couldn't analyze this video"
+            case .tooMuchMotion: return "Too much movement to find arrows"
+            }
+        }
+
+        public var recoverySuggestion: String? {
+            switch self {
+            case .tooMuchMotion: return "Film from a tripod or a steady spot, with the target in view."
+            default: return "Try another video."
+            }
+        }
     }
 
     /// The tracker's constants were tuned at 30 fps. A faster file is
@@ -116,6 +137,9 @@ public enum ArrowAnalysis {
                     try Task.checkCancellation()
                     defer { decoded += 1 }
                     guard decoded % stride == 0 else { return true }
+                    // Nothing more can be gathered; the rest of the file
+                    // would only be decoded for nothing.
+                    if configuration.pass == .candidates && pipeline.tracker.candidatesFull { return false }
                     frameTimes.append(time.seconds)
                     pipeline.push(pixelBuffer: buffer, wait: true)
                     let done = (Double(number - 1) + min(1, Double(decoded + 1) / expected)) / passes
@@ -141,6 +165,7 @@ public enum ArrowAnalysis {
             var first = configuration
             first.pass = .candidates
             let (gathered, _) = try await pass(first, number: 1)
+            if gathered.tracker.candidatesFull { throw Failure.tooMuchMotion }
             guard let found = gathered.tracker.findFlights(sounds: sounds) else { throw Failure.engine }
             flights = found
             candidates = gathered

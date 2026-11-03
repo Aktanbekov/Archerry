@@ -22,19 +22,6 @@ double elapsed_ms(Clock::time_point since) {
     return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
 }
 
-// Fraction of a region above a level, as np.mean(region > level).
-double fraction_above(const cv::Mat& image, const cv::Vec4i& b, double level) {
-    const int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
-    if (x1 <= x0 || y1 <= y0) return 1.0;
-    uint64_t count = 0;
-    for (int y = y0; y < y1; ++y) {
-        const uint8_t* row = image.ptr<uint8_t>(y);
-        for (int x = x0; x < x1; ++x)
-            if (row[x] > level) ++count;
-    }
-    return static_cast<double>(count) / (static_cast<double>(x1 - x0) * (y1 - y0));
-}
-
 // main() setup (L2585-L2598): the defaults are scaled to the picture's
 // content in the first frame.
 double resolution_scale(const cv::Mat& first_frame) {
@@ -268,7 +255,10 @@ void Engine::push(const FrameInput& frame, const FrameMotion& motion) {
     }
     const Clock::time_point start = Clock::now();
     ingested_ += 1;
-    candidate_stage_->push(ingested_, frame.gray, motion);
+    if (!candidates_full()) {
+        candidate_stage_->push(ingested_, frame.gray, motion);
+        if (table_.blobs.size() > candidate_limit_) candidates_full_.store(true, std::memory_order_relaxed);
+    }
     const double candidates_ms = elapsed_ms(start);
     stats_.candidates_ms += candidates_ms;
     if (config_.pass == Pass::Candidates) {
@@ -295,6 +285,17 @@ void Engine::push(const FrameInput& frame, const FrameMotion& motion) {
     item.matrix = motion.matrix;
     delayed_.push_back(std::move(item));
     stats_.most_delayed = std::max(stats_.most_delayed, static_cast<int>(delayed_.size()));
+    if (candidates_full()) {
+        // No more candidates, so no more flights: every frame goes on to the
+        // tracker now, with the flights committed before the table filled.
+        stats_.prepare_ms += frame.ms;
+        stats_.motion_ms += motion.ms;
+        stats_.stabiliser_ms += frame.stabiliser_ms + motion.stabiliser_ms;
+        stats_.total_ms += frame.ms + motion.ms + candidates_ms;
+        stats_.track_ms += candidates_ms;
+        release(INT_MAX);
+        return;
+    }
     const Clock::time_point finder = Clock::now();
     std::vector<double> sounds;
     {
@@ -381,6 +382,7 @@ void Engine::track_frame(const FrameInput& frame, const FrameMotion& motion) {
 }
 
 std::vector<FinderFlight> Engine::find_flights(const std::vector<double>& sounds) {
+    if (candidates_full()) throw std::runtime_error("the candidate table is full");
     found_ = archerry::find_flights(table_, FinderParams{}, sounds);
     return seedings(table_, found_);
 }
@@ -435,23 +437,11 @@ void Engine::process(const cv::Mat& gray, const FrameMotion& motion) {
             if (shot.scene == scene_) shot.apply_affine(matrix);
     }
 
-    cv::Mat bg_u8(shape, CV_8U);
-    for (int y = 0; y < shape.height; ++y) {
-        const float* b = background_.ptr<float>(y);
-        uint8_t* o = bg_u8.ptr<uint8_t>(y);
-        for (int x = 0; x < shape.width; ++x) o[x] = trunc_u8(b[x]);
-    }
-    cv::Mat full_residual;
-    cv::absdiff(bg_u8, gray, full_residual);
     // Python unpacks these before a hard cut can recompute valid_bounds, and
     // keeps using the unpacked values for the rest of the frame.
     const cv::Vec4i frame_bounds = valid_bounds_;
     const int vx0 = frame_bounds[0], vy0 = frame_bounds[1], vx1 = frame_bounds[2], vy1 = frame_bounds[3];
-    cv::Mat residual = cv::Mat::zeros(shape, CV_8U);
-    if (vx1 > vx0 && vy1 > vy0) {
-        const cv::Rect valid(vx0, vy0, vx1 - vx0, vy1 - vy0);
-        full_residual(valid).copyTo(residual(valid));
-    }
+    const cv::Mat residual = bounded_residual(background_, gray, frame_bounds);
 
     const int adaptive = adaptive_diff_threshold(residual, valid_bounds_, params_.thresh);
     const int disturbance_level = std::max(22, adaptive);
@@ -800,13 +790,15 @@ void Engine::trace_frame(const cv::Mat& matrix, int adaptive, double changed_fra
 void Engine::finish() {
     if (finished_) return;
     if (live_finder_) {
-        std::vector<double> sounds;
-        {
-            std::lock_guard<std::mutex> lock(sounds_mutex_);
-            sounds = sounds_;
+        if (!candidates_full()) {
+            std::vector<double> sounds;
+            {
+                std::lock_guard<std::mutex> lock(sounds_mutex_);
+                sounds = sounds_;
+            }
+            live_finder_->finish(table_, sounds);
+            for (FinderFlight& flight : live_finder_->take()) add_flight(std::move(flight));
         }
-        live_finder_->finish(table_, sounds);
-        for (FinderFlight& flight : live_finder_->take()) add_flight(std::move(flight));
         release(INT_MAX);
     }
     finished_ = true;
