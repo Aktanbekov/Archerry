@@ -32,6 +32,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import motion_tracker as mt  # noqa: E402
 import shot_regression as sr  # noqa: E402
+from media import media_path  # noqa: E402
 
 DEFAULT_TRUTH = HERE / "regression" / "session1_truth.json"
 DEFAULT_AUDIT = ROOT / "captures" / "session1_audit.jsonl"
@@ -414,7 +415,7 @@ def main():
     truth = sr.load_truth(args.truth)
     report = json.loads(Path(args.report).read_text())
     fps = report["fps"]
-    video = ROOT / truth["video"]
+    video = media_path(truth["video"])
     width, height = report["working_size"]
     diag = float(np.hypot(width, height))
     min_speed = max(2.0, 15.0 * (diag / np.hypot(2160, 3840)) * 60.0 / fps)

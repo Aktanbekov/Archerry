@@ -26,6 +26,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+from media import media_path  # noqa: E402
 DEFAULT_TRUTH = HERE / "regression" / "session1_truth.json"
 # A detected flight counts as a real shot when it starts within
 # [shot - BEFORE_S, shot + AFTER_S], shot being the truth file's video_s --
@@ -216,13 +218,14 @@ def main():
     truth = load_truth(truth_path)
     baseline_path = truth_path.with_name(
         truth_path.name.replace("_truth", "_baseline"))
-    video = ROOT / truth["video"]
+    video = media_path(truth["video"])
 
     if args.report:
         report_path = Path(args.report)
     else:
         if not video.is_file():
-            print(f"{video} not found; it is not in git, copy it there first")
+            print(f"{video} not found; it is not in git: put it there, or set "
+                  f"ARCHERRY_MEDIA to the folder that holds it")
             return 2
         suffix = "" if args.acquire == "trajectory" else f"_{args.acquire}"
         report_path = ROOT / "captures" / f"{video.stem}_regression{suffix}.json"

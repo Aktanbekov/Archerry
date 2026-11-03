@@ -6,7 +6,8 @@ The engine (ios/ArrowEngine, C++ on the same OpenCV) is a port of this
 directory's motion_tracker.py, candidates.py and trajectory_finder.py, not a
 separate design. Any change to detection or tracking is made here first, then
 mirrored there, and this script is how the two are kept in step. It runs both
-on session1.mp4 and the example clips, with each acquisition (--acquire):
+on session1.mp4 and the example clips (in ARCHERRY_MEDIA; see media.py), with
+each acquisition (--acquire):
 
   beam        motion_tracker.py --acquire beam: flights grown frame by frame.
   trajectory  motion_tracker.py --acquire trajectory (Python's default for a
@@ -65,6 +66,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tracker"))
+from media import media_path  # noqa: E402
+
 TRACKER = ROOT / "tracker" / "motion_tracker.py"
 CANDIDATES = ROOT / "tracker" / "candidates.py"
 FINDER = ROOT / "tracker" / "trajectory_finder.py"
@@ -75,11 +79,11 @@ CACHE = ROOT / "captures" / "parity"
 PYTHON = sys.executable
 
 CLIPS = {
-    "session1": ROOT / "session1.mp4",
-    "EX1": ROOT / "example_videos" / "EX1" / "EX1-1.mp4",
-    "EX2": ROOT / "example_videos" / "EX2" / "EX2-1.mp4",
-    "EX3": ROOT / "example_videos" / "EX3" / "EX3-1.mp4",
-    "EX4": ROOT / "example_videos" / "EX4" / "EX4-1.mp4",
+    "session1": media_path("session1.mp4"),
+    "EX1": media_path("example_videos/EX1/EX1-1.mp4"),
+    "EX2": media_path("example_videos/EX2/EX2-1.mp4"),
+    "EX3": media_path("example_videos/EX3/EX3-1.mp4"),
+    "EX4": media_path("example_videos/EX4/EX4-1.mp4"),
 }
 
 # Stage B tolerances: decoders differ by about one gray level.
