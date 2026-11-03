@@ -15,6 +15,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -57,6 +58,15 @@ struct EngineConfig {
     Acquire acquire = Acquire::Beam;
     Pass pass = Pass::Track;
 };
+
+// The most blobs the candidate table (Pass::Candidates, Pass::Live) takes,
+// at about 80 bytes each. Steady footage gathers about 26 a frame (session1:
+// 160k in 3.4 minutes), so this is over an hour of it; a hand-held walk
+// through brush (IMG_0066) gathers about 700 a frame and fills it in about
+// three minutes. Once full, the table takes nothing more: an upload's first
+// pass stops with candidates_full() and find_flights() throws, and a live
+// pass finds no new flights for the rest of the recording.
+constexpr size_t kCandidateLimit = 4000000;
 
 
 
@@ -185,6 +195,10 @@ public:
     // Pass::Live: a release heard, in seconds from the first frame. Any
     // thread.
     void add_sound(double seconds);
+    // The candidate table reached its limit (kCandidateLimit, or one set
+    // before the first frame). Any thread.
+    bool candidates_full() const { return candidates_full_.load(std::memory_order_relaxed); }
+    void set_candidate_limit(size_t blobs) { candidate_limit_ = blobs; }
     // The finder's chosen flights (Candidates: find_flights'; Live: those
     // committed): frames, points and scores, as JSON.
     std::string flights_json() const;
@@ -240,6 +254,8 @@ private:
     std::unique_ptr<CandidateStage> candidate_stage_;
     std::unique_ptr<LiveFinder> live_finder_;
     std::vector<FoundFlight> found_;
+    size_t candidate_limit_ = kCandidateLimit;
+    std::atomic<bool> candidates_full_{false};
     mutable std::mutex sounds_mutex_;
     std::vector<double> sounds_;
     int ingested_ = 0;  // frames given to the candidate stage

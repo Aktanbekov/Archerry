@@ -48,6 +48,9 @@ struct FinderParams {
     double seed_peak = 40.0;
     double seed_area = 16.0;
     double seed_min_speed = 10.0;
+    // At most this many of a frame's seedable blobs seed, the strongest by
+    // peak (ties in blob order): seeding's work goes with its cube.
+    int seed_max = 40;
     double streak_length = 60.0;
     double streak_thinness = 6.0;
     double strong = 14.0;

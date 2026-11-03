@@ -268,7 +268,10 @@ void Engine::push(const FrameInput& frame, const FrameMotion& motion) {
     }
     const Clock::time_point start = Clock::now();
     ingested_ += 1;
-    candidate_stage_->push(ingested_, frame.gray, motion);
+    if (!candidates_full()) {
+        candidate_stage_->push(ingested_, frame.gray, motion);
+        if (table_.blobs.size() > candidate_limit_) candidates_full_.store(true, std::memory_order_relaxed);
+    }
     const double candidates_ms = elapsed_ms(start);
     stats_.candidates_ms += candidates_ms;
     if (config_.pass == Pass::Candidates) {
@@ -295,6 +298,17 @@ void Engine::push(const FrameInput& frame, const FrameMotion& motion) {
     item.matrix = motion.matrix;
     delayed_.push_back(std::move(item));
     stats_.most_delayed = std::max(stats_.most_delayed, static_cast<int>(delayed_.size()));
+    if (candidates_full()) {
+        // No more candidates, so no more flights: every frame goes on to the
+        // tracker now, with the flights committed before the table filled.
+        stats_.prepare_ms += frame.ms;
+        stats_.motion_ms += motion.ms;
+        stats_.stabiliser_ms += frame.stabiliser_ms + motion.stabiliser_ms;
+        stats_.total_ms += frame.ms + motion.ms + candidates_ms;
+        stats_.track_ms += candidates_ms;
+        release(INT_MAX);
+        return;
+    }
     const Clock::time_point finder = Clock::now();
     std::vector<double> sounds;
     {
@@ -381,6 +395,7 @@ void Engine::track_frame(const FrameInput& frame, const FrameMotion& motion) {
 }
 
 std::vector<FinderFlight> Engine::find_flights(const std::vector<double>& sounds) {
+    if (candidates_full()) throw std::runtime_error("the candidate table is full");
     found_ = archerry::find_flights(table_, FinderParams{}, sounds);
     return seedings(table_, found_);
 }
@@ -800,13 +815,15 @@ void Engine::trace_frame(const cv::Mat& matrix, int adaptive, double changed_fra
 void Engine::finish() {
     if (finished_) return;
     if (live_finder_) {
-        std::vector<double> sounds;
-        {
-            std::lock_guard<std::mutex> lock(sounds_mutex_);
-            sounds = sounds_;
+        if (!candidates_full()) {
+            std::vector<double> sounds;
+            {
+                std::lock_guard<std::mutex> lock(sounds_mutex_);
+                sounds = sounds_;
+            }
+            live_finder_->finish(table_, sounds);
+            for (FinderFlight& flight : live_finder_->take()) add_flight(std::move(flight));
         }
-        live_finder_->finish(table_, sounds);
-        for (FinderFlight& flight : live_finder_->take()) add_flight(std::move(flight));
         release(INT_MAX);
     }
     finished_ = true;

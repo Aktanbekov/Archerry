@@ -74,6 +74,14 @@ PARAMS = {
     "seed_peak": 40.0,
     "seed_area": 16.0,
     "seed_min_speed": 10.0,
+    # At most this many of a frame's seedable blobs seed, the strongest by
+    # peak (ties in blob order). Seeding tries every triplet over three
+    # frames, so its work goes with the cube of this. Steady footage has a
+    # few seedable blobs a frame (session1: 4 or fewer in 99% of frames, at
+    # most 382 in a one-frame burst), but a hand-held walk through brush
+    # (IMG_0066) has about 700 in every frame: 1e9 triplets a frame, and
+    # more memory than a phone has. The rest may still join a flight.
+    "seed_max": 40,
     # A one-frame streak this long and thin is a flight on its own.
     "streak_length": 60.0,
     "streak_thinness": 6.0,
@@ -148,11 +156,16 @@ class Segment:
         self.count = np.array([len(idx) for idx in self.index])
         self.recurrent = self._recurrence(cache.params)
         params = cache.params
-        self.seedable = [
-            ~rec & (blobs["peak"][idx] >= params["seed_peak"]) &
-            (blobs["area"][idx] >= params["seed_area"])
-            for rec, idx in zip(self.recurrent, self.index)
-        ]
+        self.seedable = []
+        for rec, idx in zip(self.recurrent, self.index):
+            peak = blobs["peak"][idx]
+            seedable = ~rec & (peak >= params["seed_peak"]) & \
+                (blobs["area"][idx] >= params["seed_area"])
+            strong = np.flatnonzero(seedable)
+            if len(strong) > params["seed_max"]:
+                order = np.argsort(-peak[strong], kind="stable")
+                seedable[strong[order[params["seed_max"]:]]] = False
+            self.seedable.append(seedable)
 
     def _recurrence(self, params):
         radius, window = params["recur_px"], params["recur_window"]
@@ -286,8 +299,8 @@ def grow(seg, chain, params):
 
 
 def seeds(seg, params):
-    """Triplets of seedable points, one per frame, that line up."""
-    out = []
+    """Triplets of seedable points, one per frame, that line up, yielded as
+    they are found (a busy segment has far too many to hold at once)."""
     n = len(seg.frame)
     gap = params["max_gap"]
     pts = [seg.points[k][seg.seedable[k]] for k in range(n)]
@@ -324,9 +337,8 @@ def seeds(seg, params):
                     (ratio <= params["step_ratio_max"]) &
                     (along / dt2 >= params["seed_min_speed"]))
                 for p, q in zip(hit_p, hit_c):
-                    out.append([(a, int(ia[pa[p]])), (b, int(ib[pb[p]])),
-                                (c, int(ic[q]))])
-    return out
+                    yield [(a, int(ia[pa[p]])), (b, int(ib[pb[p]])),
+                           (c, int(ic[q]))]
 
 
 def describe(flight, cache, params):

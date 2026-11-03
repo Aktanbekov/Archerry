@@ -88,16 +88,19 @@ public final class ArrowTracker {
         public var finderMilliseconds: Double
         /// Live: the most frames that waited for the finder.
         public var mostDelayed: Int
+        /// The candidate table filled up (`candidatesFull`).
+        public var candidatesFull: Bool
 
         public init(frames: Int = 0, duplicates: Int = 0, skipped: Int = 0, totalMilliseconds: Double = 0,
                     stabiliserMilliseconds: Double = 0, slowestMilliseconds: Double = 0,
                     prepareMilliseconds: Double = 0, motionMilliseconds: Double = 0,
                     trackMilliseconds: Double = 0, slowestTrackMilliseconds: Double = 0,
                     width: Int = 0, height: Int = 0, candidatesMilliseconds: Double = 0,
-                    finderMilliseconds: Double = 0, mostDelayed: Int = 0) {
+                    finderMilliseconds: Double = 0, mostDelayed: Int = 0, candidatesFull: Bool = false) {
             self.candidatesMilliseconds = candidatesMilliseconds
             self.finderMilliseconds = finderMilliseconds
             self.mostDelayed = mostDelayed
+            self.candidatesFull = candidatesFull
             self.frames = frames
             self.duplicates = duplicates
             self.skipped = skipped
@@ -271,14 +274,30 @@ public final class ArrowTracker {
             height: Int(raw.height),
             candidatesMilliseconds: raw.candidates_ms,
             finderMilliseconds: raw.finder_ms,
-            mostDelayed: Int(raw.most_delayed)
+            mostDelayed: Int(raw.most_delayed),
+            candidatesFull: raw.candidates_full != 0
         )
+    }
+
+    /// The candidate table (`.candidates` or `.live` pass) holds as many
+    /// blobs as the engine allows, a few million: a clip with that much
+    /// motion everywhere, such as a hand-held walk through brush, would
+    /// otherwise take more memory than the phone has. From then on the table
+    /// takes nothing more, so a first pass cannot find flights
+    /// (`findFlights` returns nil) and a live pass finds no new ones. Safe to
+    /// read from any thread while frames are pushed.
+    public var candidatesFull: Bool { ae_candidates_full(engine) != 0 }
+
+    /// Sets the candidate table's limit, in blobs, before the first frame.
+    /// For tests.
+    public func setCandidateLimit(_ blobs: Int) {
+        ae_set_candidate_limit(engine, max(0, blobs))
     }
 
     /// Runs the trajectory finder over the candidates this engine gathered
     /// (`.candidates` pass, after `finish()`) or loaded. `sounds` are release
     /// times in seconds from the first frame. Returns the number of flights,
-    /// or nil.
+    /// or nil (also when `candidatesFull`).
     public func findFlights(sounds: [Double]) -> Int? {
         let found = sounds.withUnsafeBufferPointer { ae_find_flights(engine, $0.baseAddress, Int32($0.count)) }
         return found < 0 ? nil : Int(found)

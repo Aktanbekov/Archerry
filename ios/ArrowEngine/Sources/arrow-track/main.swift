@@ -15,6 +15,7 @@
 //   arrow-track --raw-gray W H --fps 30 --candidates-out c.bin < frames.gray
 //   arrow-track --raw-gray W H --fps 30 --candidates c.bin --report r.json < frames.gray
 //   arrow-track --source clip.mp4 --live --report r.json
+//   arrow-track --source clip.mp4 --candidate-limit 50000 --report r.json
 //
 // --source decodes the video exactly as the app does (AVFoundation, video
 // range luma, rotation from the track's transform; a video larger than
@@ -41,6 +42,10 @@
 // candidates (and runs the finder), --candidates reads them for the second.
 // --live runs the single pass the app records with, the tracking a few
 // seconds behind the finder. --acquire beam is the engine's original way.
+// --candidate-limit lowers the candidate table's limit (a few million
+// blobs), to see what a clip with motion everywhere does: the first pass
+// stops and arrow-track exits 3, as the app's analysis fails with
+// ArrowAnalysis.Failure.tooMuchMotion; live finds no more flights.
 import ArrowEngine
 import AVFoundation
 import Foundation
@@ -70,6 +75,7 @@ struct Options {
     var live = false
     var fullSize = false
     var capacity: Int?
+    var candidateLimit: Int?
 }
 
 func fail(_ message: String) -> Never {
@@ -118,6 +124,7 @@ func parse() -> Options {
         case "--live": options.live = true
         case "--full-size": options.fullSize = true
         case "--capacity": options.capacity = max(1, Int(next(arg)) ?? 1)
+        case "--candidate-limit": options.candidateLimit = max(0, Int(next(arg)) ?? 0)
         default: fail("unknown argument \(arg)")
         }
     }
@@ -154,6 +161,7 @@ final class Engine {
             self.tracker = tracker
             pipeline = nil
         }
+        if let limit = options.candidateLimit { tracker.setCandidateLimit(limit) }
     }
 
     func push(pixelBuffer: CVPixelBuffer) {
@@ -230,6 +238,10 @@ func write(_ text: String, to path: String) {
 /// engine then holds the flights for the second pass.
 func findFlights(_ candidates: ArrowTracker, sounds: [Double]) {
     if let path = options.candidatesOut, !candidates.saveCandidates(to: path) { fail("cannot write \(path)") }
+    if candidates.candidatesFull {
+        FileHandle.standardError.write(Data("too much motion: the candidate table is full (ArrowAnalysis.Failure.tooMuchMotion)\n".utf8))
+        exit(3)
+    }
     guard let count = candidates.findFlights(sounds: sounds) else { fail("the finder failed") }
     print("trajectory finder: \(count) flights, \(sounds.count) sounds")
     if let path = options.flightsOut { write(candidates.flightsJSON(), to: path) }
@@ -329,6 +341,8 @@ if let (width, height) = options.rawGray {
             try await VideoFrameReader(asset: asset, size: decodedSize).forEachFrame { buffer, time in
                 defer { decoded += 1 }
                 guard decoded % options.stride == 0 else { return true }
+                // As ArrowAnalysis: a full table takes nothing more.
+                if configuration.pass == .candidates && engine.tracker.candidatesFull { return false }
                 frameTimes.append(time.seconds)
                 engine.push(pixelBuffer: buffer)
                 if let grayWriter, let frame = engine.tracker.lastFrame() { grayWriter.write(Data(frame.luma)) }
@@ -415,9 +429,9 @@ print(String(format: "per frame: prepare %.2f ms, motion %.2f ms, tracking %.2f 
              stats.perFrame(stats.prepareMilliseconds), stats.perFrame(stats.motionMilliseconds),
              stats.perFrame(stats.trackMilliseconds), stats.slowestTrackMilliseconds))
 if options.live {
-    print(String(format: "live: candidates %.2f ms, finder %.2f ms per frame; at most %d frames waited for the finder",
+    print(String(format: "live: candidates %.2f ms, finder %.2f ms per frame; at most %d frames waited for the finder%@",
                  stats.perFrame(stats.candidatesMilliseconds), stats.perFrame(stats.finderMilliseconds),
-                 stats.mostDelayed))
+                 stats.mostDelayed, stats.candidatesFull ? "; the candidate table filled up" : ""))
 }
 for shot in tracker.shots {
     print(String(format: "shot %d: frames %d-%d, %@ landing (%.1f, %.1f)%@",
