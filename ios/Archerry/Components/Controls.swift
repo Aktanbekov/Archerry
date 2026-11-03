@@ -2,6 +2,7 @@ import SwiftUI
 
 // MARK: - Buttons
 
+/// The one action a screen exists for: a full-width prominent system button.
 struct PrimaryButton: View {
     let title: String
     var icon: String?
@@ -9,20 +10,16 @@ struct PrimaryButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                if let icon { Image(systemName: icon) }
-                Text(title)
-            }
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(Palette.onAccent)
-            .frame(maxWidth: .infinity)
-            .frame(height: 52)
-            .background(Palette.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            ButtonLabel(title: title, icon: icon)
+                .foregroundStyle(Palette.onAccent)
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .tint(Palette.accent)
     }
 }
 
+/// The second choice beside a primary button.
 struct SecondaryButton: View {
     let title: String
     var icon: String?
@@ -30,74 +27,62 @@ struct SecondaryButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                if let icon { Image(systemName: icon) }
-                Text(title)
-            }
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(Palette.textPrimary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 52)
-            .background(Palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Palette.stroke, lineWidth: 1)
-            )
+            ButtonLabel(title: title, icon: icon)
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+        .tint(Palette.accent)
     }
 }
 
+private struct ButtonLabel: View {
+    let title: String
+    var icon: String?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let icon { Image(systemName: icon) }
+            Text(title)
+        }
+        .font(.headline)
+        .frame(maxWidth: .infinity, minHeight: 30)
+    }
+}
+
+/// Dims a custom button while it is held, the way system plain buttons do.
 struct PressableButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .opacity(configuration.isPressed ? 0.85 : 1)
+            .opacity(configuration.isPressed ? 0.6 : 1)
             .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 
 // MARK: - Segmented control
 
+/// The system segmented picker.
 struct SegmentedControl<Option: Hashable>: View {
     let options: [Option]
     let title: (Option) -> String
     @Binding var selection: Option
 
-    @Namespace private var namespace
-
     var body: some View {
-        HStack(spacing: 4) {
+        Picker(selection: $selection) {
             ForEach(options, id: \.self) { option in
-                let isSelected = option == selection
-                Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        selection = option
-                    }
-                } label: {
-                    Text(title(option))
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isSelected ? Palette.textPrimary : Palette.textSecondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                        .background {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Palette.surfaceElevated)
-                                    .matchedGeometryEffect(id: "segment", in: namespace)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
+                Text(title(option)).tag(option)
             }
+        } label: {
+            EmptyView()
         }
-        .padding(4)
-        .background(Palette.segmentTrack, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .pickerStyle(.segmented)
+        .labelsHidden()
     }
 }
 
 // MARK: - Progress
 
+/// The system linear progress bar. `height` is kept for older call sites;
+/// the bar is drawn at the system's own thickness.
 struct ThinProgressBar: View {
     /// 0...1
     var value: Double
@@ -105,20 +90,15 @@ struct ThinProgressBar: View {
     var tint: Color = Palette.accent
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Palette.textPrimary.opacity(0.1))
-                Capsule()
-                    .fill(tint)
-                    .frame(width: max(0, min(1, value)) * geo.size.width)
-            }
-        }
-        .frame(height: height)
+        ProgressView(value: max(0, min(1, value)))
+            .progressViewStyle(.linear)
+            .tint(tint)
     }
 }
 
 // MARK: - Badges
 
+/// A short status laid over camera footage or video.
 struct Pill: View {
     let text: String
     var systemImage: String?
@@ -127,14 +107,14 @@ struct Pill: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            if let systemImage { Image(systemName: systemImage).font(.system(size: 11, weight: .semibold)) }
-            Text(text).font(.system(size: 13, weight: .semibold))
+            if let systemImage { Image(systemName: systemImage).imageScale(.small) }
+            Text(text)
         }
+        .font(.subheadline.weight(.semibold))
         .foregroundStyle(foreground)
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(background, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
     }
 }
 
@@ -149,17 +129,19 @@ struct DeltaLabel: View {
     var body: some View {
         HStack(spacing: 3) {
             Image(systemName: value < 0 ? "arrow.down" : "arrow.up")
-                .font(.system(size: 11, weight: .bold))
+                .imageScale(.small)
             Text(formatted)
-                .font(.system(size: 13, weight: .semibold))
         }
+        .font(.footnote.weight(.semibold))
         .foregroundStyle(isGood ? Palette.positive : Palette.negative)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(value < 0 ? "Down" : "Up") \(formatted), \(isGood ? "better" : "worse")")
     }
 }
 
 // MARK: - Stat tiles
 
-/// Small tile used in rows of two or three under a hero visual.
+/// A measured value with its label. Use only for real values.
 struct StatTile: View {
     let label: String
     let value: String
@@ -183,21 +165,22 @@ struct StatTile: View {
                 ThinProgressBar(value: progress)
                     .padding(.top, 6)
                     .padding(.bottom, 2)
-            } else {
-                Text(caption ?? " ")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Palette.textTertiary)
-                    .lineLimit(1)
+            } else if let caption {
+                Text(caption)
+                    .font(.footnote)
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .frame(maxHeight: .infinity, alignment: .top)
         .card(fill: Palette.surface)
+        .accessibilityElement(children: .combine)
     }
 }
 
-/// Larger tile used on the Insights screen, with a trend delta.
+/// A measured value with how it changed, for the Insights screen.
 struct InsightTile: View {
     let label: String
     let value: String
@@ -206,7 +189,7 @@ struct InsightTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label)
-                .font(.system(size: 13))
+                .font(.subheadline)
                 .foregroundStyle(Palette.textSecondary)
             Text(value)
                 .font(.statValueLarge)
@@ -218,29 +201,37 @@ struct InsightTile: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .card()
+        .accessibilityElement(children: .combine)
     }
 }
 
-// MARK: - Section header
+// MARK: - Section
 
+/// A titled group: the title above, the content in one grouped card, like
+/// a section of an inset-grouped list.
 struct SectionCard<Content: View>: View {
     let title: String
     var trailing: AnyView?
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
                 Text(title)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.title3.weight(.semibold))
                     .foregroundStyle(Palette.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if let trailing { trailing }
             }
-            content
+            .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: 14) {
+                content
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .card()
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
     }
 }
