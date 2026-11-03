@@ -245,12 +245,11 @@ struct GoogleSignInButton: View {
                     .accessibilityHidden(true)
                 Text("Continue with Google")
                     .font(.body.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .multilineTextAlignment(.center)
             }
             .foregroundStyle(Color(hex: colorScheme == .dark ? 0xE3E3E3 : 0x1F1F1F))
-            .frame(maxWidth: .infinity)
-            .frame(height: 50)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, minHeight: 50)
             .background(Color(hex: colorScheme == .dark ? 0x131314 : 0xFFFFFF), in: Capsule())
             .overlay(
                 Capsule().strokeBorder(Color(hex: colorScheme == .dark ? 0x8E918F : 0x747775), lineWidth: 1)

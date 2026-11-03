@@ -1,13 +1,18 @@
+import Photos
+import PhotosUI
 import SwiftUI
 
+/// Picks a video from Photos to analyse. Uses the library directly, not the
+/// system picker, because a saved session needs the asset's local
+/// identifier to replay it later.
 struct SelectVideoView: View {
     var onSelect: (VideoItem) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var library = VideoLibrary()
     @State private var tab: PickerTab = .recents
     @State private var albums: [AlbumSummary] = []
-    @State private var activeAlbum: AlbumSummary?
 
     enum PickerTab: String, CaseIterable, Identifiable {
         case recents = "Recents"
@@ -15,126 +20,216 @@ struct SelectVideoView: View {
         var id: String { rawValue }
     }
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 3), count: 3)
-
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                SegmentedControl(options: PickerTab.allCases, title: \.rawValue, selection: $tab)
-                    .screenPadding()
-                    .padding(.top, 8)
-
-                if let activeAlbum, tab == .recents {
-                    HStack(spacing: 6) {
-                        Button {
-                            self.activeAlbum = nil
-                            Task { await library.load() }
-                        } label: {
-                            Label("All videos", systemImage: "chevron.left")
-                                .font(.system(size: 13, weight: .medium))
+            content
+                .background(Palette.background)
+                .navigationTitle("Choose a Video")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { dismiss() }
+                    }
+                    if library.canRead {
+                        ToolbarItem(placement: .principal) {
+                            SegmentedControl(options: PickerTab.allCases, title: \.rawValue, selection: $tab)
+                                .frame(width: 220)
                         }
-                        Spacer()
-                        Text(activeAlbum.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Palette.textSecondary)
-                    }
-                    .screenPadding()
-                }
-
-                Group {
-                    switch tab {
-                    case .recents: grid
-                    case .albums: albumList
                     }
                 }
-            }
-            .background(Palette.background)
-            .navigationTitle("Select Video")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                        .foregroundStyle(Palette.textPrimary)
+                .navigationDestination(for: AlbumSummary.self) { album in
+                    AlbumVideosView(album: album, onSelect: onSelect)
                 }
-            }
         }
-        .task {
-            await library.load()
-            albums = await library.loadAlbums()
+        .task { await reload() }
+        // Access may have been turned on in Settings while the picker was open.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, library.hasLoaded, !library.canRead {
+                Task { await reload() }
+            }
         }
     }
 
-    private var grid: some View {
-        ScrollView {
-            if library.isLoading && library.items.isEmpty {
-                ProgressView()
-                    .tint(Palette.accent)
-                    .padding(.top, 60)
-            } else {
-                LazyVGrid(columns: columns, spacing: 3) {
-                    ForEach(library.items) { item in
-                        Button {
-                            onSelect(item)
-                        } label: {
-                            VideoCell(item: item)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 3)
+    @ViewBuilder
+    private var content: some View {
+        if !library.hasLoaded {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !library.canRead {
+            PhotosAccessView(status: library.authorization) {
+                Task { await reload() }
             }
-
-            if library.usesPlaceholders {
-                Text("Showing sample clips — allow photo access to pick your own videos.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Palette.textTertiary)
-                    .multilineTextAlignment(.center)
-                    .screenPadding()
-                    .padding(.vertical, 16)
+        } else {
+            switch tab {
+            case .recents:
+                VideoGrid(
+                    items: library.items,
+                    isLimited: library.authorization == .limited,
+                    onSelect: onSelect,
+                    onChoseMore: { Task { await reload() } }
+                )
+            case .albums:
+                albumList
             }
         }
-        .scrollIndicators(.hidden)
     }
 
     private var albumList: some View {
+        List(albums) { album in
+            NavigationLink(value: album) {
+                LabeledContent(album.title, value: "\(album.count)")
+            }
+            .accessibilityLabel("\(album.title), \(album.count) \(album.count == 1 ? "video" : "videos")")
+        }
+        .listStyle(.insetGrouped)
+        .overlay {
+            if albums.isEmpty {
+                ContentUnavailableView(
+                    "No Albums with Videos",
+                    systemImage: "rectangle.stack",
+                    description: Text("Albums that contain a video appear here.")
+                )
+            }
+        }
+    }
+
+    private func reload() async {
+        await library.load()
+        albums = await library.loadAlbums()
+    }
+}
+
+/// The videos in one album.
+private struct AlbumVideosView: View {
+    let album: AlbumSummary
+    var onSelect: (VideoItem) -> Void
+    @State private var library = VideoLibrary()
+
+    var body: some View {
+        Group {
+            if library.hasLoaded {
+                VideoGrid(items: library.items, isLimited: false, onSelect: onSelect, onChoseMore: {})
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(Palette.background)
+        .navigationTitle(album.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await library.load(album: album) }
+    }
+}
+
+/// Thumbnails three across, newest first, with a note when only some of
+/// the library is shared with the app.
+private struct VideoGrid: View {
+    let items: [VideoItem]
+    let isLimited: Bool
+    var onSelect: (VideoItem) -> Void
+    var onChoseMore: () -> Void
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+
+    var body: some View {
         ScrollView {
-            LazyVStack(spacing: 8) {
-                ForEach(albums) { album in
+            if isLimited {
+                LimitedAccessNote(onChoseMore: onChoseMore)
+                    .screenPadding()
+                    .padding(.vertical, 12)
+            }
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(items) { item in
                     Button {
-                        activeAlbum = album
-                        tab = .recents
-                        Task { await library.load(album: album) }
+                        onSelect(item)
                     } label: {
-                        HStack(spacing: 14) {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Palette.surfaceElevated)
-                                .frame(width: 52, height: 52)
-                                .overlay(
-                                    Image(systemName: "rectangle.stack.fill")
-                                        .foregroundStyle(Palette.textSecondary)
-                                )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(album.title)
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(Palette.textPrimary)
-                                Text("\(album.count) videos")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(Palette.textSecondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(Palette.textTertiary)
-                        }
-                        .padding(12)
-                        .card()
+                        VideoCell(item: item)
                     }
                     .buttonStyle(PressableButtonStyle())
                 }
             }
-            .screenPadding()
         }
-        .scrollIndicators(.hidden)
+        .overlay {
+            if items.isEmpty {
+                ContentUnavailableView(
+                    "No Videos",
+                    systemImage: "video.slash",
+                    description: Text(isLimited
+                        ? "None of the items you shared with Archerry is a video. Choose more to add one."
+                        : "Videos you film with the Camera app appear here.")
+                )
+                .padding(.top, isLimited ? 120 : 0)
+            }
+        }
+    }
+}
+
+/// Says that Archerry sees only the items the archer picked, and lets them
+/// pick more.
+private struct LimitedAccessNote: View {
+    var onChoseMore: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Archerry can see only the photos and videos you chose.")
+                .font(.subheadline)
+                .foregroundStyle(Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Choose More Videos") {
+                guard let presenter = UIApplication.shared.topViewController else { return }
+                PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: presenter) { _ in
+                    Task { @MainActor in onChoseMore() }
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 44)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Shown when the app cannot read Photos: turned off, restricted, or the
+/// question was never answered.
+private struct PhotosAccessView: View {
+    let status: PHAuthorizationStatus
+    var onRetry: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(title, systemImage: "photo.badge.exclamationmark")
+        } description: {
+            Text(message)
+        } actions: {
+            switch status {
+            case .denied:
+                Button("Open Settings") { SystemSettings.open() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .tint(Palette.accent)
+            case .notDetermined:
+                Button("Try Again", action: onRetry)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .tint(Palette.accent)
+            default:
+                EmptyView()
+            }
+        }
+    }
+
+    private var title: String {
+        status == .notDetermined ? "Photos Access Needed" : "Photos Access Is Off"
+    }
+
+    private var message: String {
+        switch status {
+        case .restricted:
+            return "Photo library access is restricted on this phone, so Archerry can't show your videos."
+        case .notDetermined:
+            return "Archerry needs to read your photo library to analyze a video you filmed."
+        default:
+            return "To analyze a video you filmed, allow Archerry to read your photo library in Settings."
+        }
     }
 }
 
@@ -156,53 +251,39 @@ struct VideoCell: View {
                         .resizable()
                         .scaledToFill()
                 } else {
-                    PlaceholderThumbnail(seed: item.id.hashValue)
+                    Palette.surfaceElevated
                 }
             }
             .clipped()
             .overlay(alignment: .bottomTrailing) {
-                HStack(spacing: 3) {
-                    Image(systemName: "video.fill")
-                        .font(.system(size: 9, weight: .semibold))
-                    Text(item.durationText)
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.5), in: Capsule())
-                .padding(5)
+                Text(item.durationText)
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .padding(5)
             }
             .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Video, \(item.durationText)")
+            .accessibilityAddTraits(.isButton)
     }
 }
 
-/// Stand-in artwork so the grid reads correctly without photo access.
-struct PlaceholderThumbnail: View {
-    let seed: Int
-
-    var body: some View {
-        let hue = Double(abs(seed) % 60) / 360 + 0.22
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(hue: hue, saturation: 0.25, brightness: 0.42),
-                    Color(hue: hue, saturation: 0.3, brightness: 0.16)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            ArcherSilhouette()
-                .fill(Color.black.opacity(0.55))
-                .padding(.horizontal, 18)
-                .padding(.top, 22)
-            TargetFaceView(hit: nil, showsCrosshair: false, showsArrowShaft: false)
-                .frame(width: 26, height: 26)
-                .offset(x: 30, y: -6)
-                .opacity(0.9)
+private extension UIApplication {
+    /// The view controller on top, to present the system's limited-library
+    /// picker from.
+    var topViewController: UIViewController? {
+        var top = connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?
+            .rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
         }
+        return top
     }
 }
 

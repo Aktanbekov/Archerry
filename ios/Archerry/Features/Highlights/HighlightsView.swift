@@ -25,6 +25,8 @@ struct HighlightsView: View {
     @State private var saveState: SaveState = .idle
     @State private var fullSaveState: SaveState = .idle
     @State private var watchingFullSession = false
+    /// Saving failed because the app may not add to Photos.
+    @State private var photosDenied = false
 
     private enum SaveState: Equatable {
         case idle, saving, saved, failed
@@ -57,8 +59,8 @@ struct HighlightsView: View {
                 #if DEBUG
                 if let debugNote {
                     Text(debugNote)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(Palette.textTertiary)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Palette.textSecondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 #endif
@@ -93,6 +95,12 @@ struct HighlightsView: View {
             await buildReel(asset: asset)
         }
         .onDisappear { playback.stop() }
+        .alert("Photos Access Is Off", isPresented: $photosDenied) {
+            Button("Open Settings") { SystemSettings.open() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("To save videos, allow Archerry to add to your photo library in Settings.")
+        }
         .sheet(isPresented: $watchingFullSession) {
             VideoPlayer(player: AVPlayer(url: session.videoURL))
                 .ignoresSafeArea()
@@ -109,7 +117,7 @@ struct HighlightsView: View {
                     .font(.statValueLarge)
                     .foregroundStyle(Palette.textPrimary)
                 Text(detailLine)
-                    .font(.system(size: 13))
+                    .font(.footnote)
                     .foregroundStyle(Palette.textSecondary)
             }
             Spacer()
@@ -117,13 +125,11 @@ struct HighlightsView: View {
                 playback.pause()
                 watchingFullSession = true
             } label: {
-                Label("Full video", systemImage: "play.rectangle")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Palette.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Palette.surfaceElevated, in: Capsule())
+                Label("Full Video", systemImage: "play.rectangle")
+                    .font(.subheadline.weight(.semibold))
             }
+            .buttonStyle(.bordered)
+            .tint(Palette.accent)
         }
         .padding(.top, 4)
     }
@@ -145,7 +151,7 @@ struct HighlightsView: View {
                 Color.black
                 if reelFailed {
                     Text("Couldn't build the highlights.")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                 } else {
                     ProgressView().tint(.white)
@@ -154,7 +160,7 @@ struct HighlightsView: View {
 
             if playback.isPaused {
                 Image(systemName: "play.fill")
-                    .font(.system(size: 40))
+                    .font(.largeTitle)
                     .foregroundStyle(.white.opacity(0.9))
                     .shadow(radius: 8)
             }
@@ -164,7 +170,7 @@ struct HighlightsView: View {
                 HStack(alignment: .bottom) {
                     if shots.isEmpty {
                         Text(noShotsHint)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.footnote.weight(.medium))
                             .foregroundStyle(.white)
                             .padding(10)
                             .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
@@ -174,9 +180,9 @@ struct HighlightsView: View {
                         playback.isMuted.toggle()
                     } label: {
                         Image(systemName: playback.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.body.weight(.semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 44, height: 44)
                             .background(Color.black.opacity(0.55), in: Circle())
                     }
                     .accessibilityLabel(playback.isMuted ? "Unmute" : "Mute")
@@ -185,11 +191,7 @@ struct HighlightsView: View {
             .padding(12)
         }
         .aspectRatio(aspect, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
-                .strokeBorder(Palette.stroke, lineWidth: 1)
-        )
+        .clipShape(RoundedRectangle(cornerRadius: Metrics.tileRadius, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { playback.togglePause() }
         .gesture(
@@ -241,7 +243,7 @@ struct HighlightsView: View {
                 Palette.surfaceElevated
             }
             Text("\(shot.number)")
-                .font(.system(size: 13, weight: .bold))
+                .font(.caption.weight(.bold))
                 .foregroundStyle(.white)
                 .shadow(radius: 3)
                 .padding(5)
@@ -251,7 +253,7 @@ struct HighlightsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isSelected ? Palette.accent : Palette.stroke, lineWidth: isSelected ? 2.5 : 1)
+                .strokeBorder(isSelected ? Palette.accent : .clear, lineWidth: 2.5)
         )
     }
 
@@ -346,6 +348,7 @@ struct HighlightsView: View {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             saveState = .failed
+            photosDenied = true
             return
         }
         let url = FileManager.default.temporaryDirectory
@@ -367,6 +370,7 @@ struct HighlightsView: View {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             fullSaveState = .failed
+            photosDenied = true
             return
         }
         do {

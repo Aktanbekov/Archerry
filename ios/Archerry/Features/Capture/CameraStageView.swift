@@ -81,7 +81,7 @@ struct CameraStageView: View {
                 Spacer()
                 if !isRecording {
                     Text("Fit the target inside the circle\nfor best results.")
-                        .font(.system(size: 19, weight: .semibold))
+                        .font(.title3.weight(.semibold))
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.6), radius: 6)
@@ -94,12 +94,12 @@ struct CameraStageView: View {
 
             if let toast {
                 Text(toast)
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.headline)
                     .foregroundStyle(Palette.onAccent)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
                     .background(Palette.accent, in: Capsule())
-                    .transition(.scale.combined(with: .opacity))
+                    .transition(.opacity)
                     .frame(maxHeight: .infinity, alignment: .top)
                     .padding(.top, 84)
             }
@@ -109,7 +109,7 @@ struct CameraStageView: View {
                 VStack(spacing: 14) {
                     ProgressView().tint(.white).controlSize(.large)
                     Text(recorder.phase == .finishing ? "Preparing highlights…" : "Starting camera…")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                 }
             }
@@ -156,7 +156,7 @@ struct CameraStageView: View {
                     HStack(spacing: 8) {
                         Circle().fill(Color.red).frame(width: 10, height: 10)
                         Text(Self.clock(context.date.timeIntervalSince(started)))
-                            .font(.system(size: 17, weight: .semibold).monospacedDigit())
+                            .font(.headline.monospacedDigit())
                             .foregroundStyle(.white)
                     }
                     .padding(.horizontal, 14)
@@ -185,12 +185,13 @@ struct CameraStageView: View {
                     Image(systemName: "mic.slash.fill")
                         .foregroundStyle(Self.guidePink)
                     Text("Microphone is off. Arrows are still tracked, but the recording will have no sound.")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(.white)
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Allow") { Self.openSettings() }
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.footnote.weight(.bold))
                         .foregroundStyle(Palette.mediaAccent)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .padding(12)
                 .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -244,12 +245,14 @@ struct CameraStageView: View {
                         .frame(width: 88, height: 88)
                         .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
                     Text("START")
-                        .font(.system(size: 19, weight: .heavy))
+                        .font(.title3.weight(.heavy))
                         .foregroundStyle(.white)
                 }
             }
         }
         .buttonStyle(PressableButtonStyle())
+        // The button is a fixed circle, so its word stops growing early.
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .disabled(!(recorder.phase == .ready || isRecording))
         .accessibilityLabel(isRecording ? "Stop recording" : "Start recording")
     }
@@ -257,29 +260,31 @@ struct CameraStageView: View {
     private var shotCounter: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text("\(recorder.shots.count)")
-                .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
+                .font(.system(.largeTitle, design: .rounded, weight: .bold).monospacedDigit())
                 .contentTransition(.numericText())
-                .animation(.spring(response: 0.3), value: recorder.shots.count)
+                .animation(.easeOut(duration: 0.25), value: recorder.shots.count)
             Text(recorder.shots.count == 1 ? "arrow" : "arrows")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.75))
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(Color.black.opacity(0.55), in: Capsule())
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .accessibilityElement(children: .combine)
     }
 
     private func textButton(_ text: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(text)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .frame(width: 52, height: 52)
                 .background(Color.black.opacity(0.55), in: Circle())
         }
         .buttonStyle(PressableButtonStyle())
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .accessibilityLabel(label)
         .accessibilityValue(text)
     }
@@ -305,15 +310,15 @@ struct CameraStageView: View {
             }
             Spacer()
             Image(systemName: reason == .cameraDenied ? "video.slash" : "camera.metering.unknown")
-                .font(.system(size: 40, weight: .light))
+                .font(.system(.largeTitle, weight: .light))
                 .foregroundStyle(.white.opacity(0.75))
-            Text(reason == .cameraDenied ? "Camera access is off" : "No camera on this device")
-                .font(.system(size: 20, weight: .semibold))
+            Text(reason == .cameraDenied ? "Camera Access Is Off" : "No Camera on This Device")
+                .font(.title3.weight(.semibold))
                 .foregroundStyle(.white)
             Text(reason == .cameraDenied
                  ? "Allow camera access in Settings to record your session."
                  : Self.noCameraHint)
-                .font(.system(size: 15))
+                .font(.subheadline)
                 .foregroundStyle(.white.opacity(0.75))
                 .multilineTextAlignment(.center)
             if reason == .cameraDenied {
@@ -358,7 +363,7 @@ struct CameraStageView: View {
     }
 
     private func show(toast text: String) {
-        withAnimation(.spring(response: 0.3)) { toast = text }
+        withAnimation(.easeOut(duration: 0.2)) { toast = text }
         let shown = text
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
             guard toast == shown else { return }
