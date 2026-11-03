@@ -94,23 +94,24 @@ struct GroupPlotView: View {
 /// What the plot's marks mean.
 struct GroupPlotLegend: View {
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 16) { items }
-            VStack(alignment: .leading, spacing: 6) { items }
+        Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 6) {
+            GridRow {
+                Label { Text("Seen landing") } icon: {
+                    Circle().fill(GroupPlotView.arrowColor).frame(width: 10, height: 10)
+                }
+                Label("Group centre", systemImage: "plus")
+            }
+            GridRow {
+                Label { Text("Estimated") } icon: {
+                    Circle().strokeBorder(GroupPlotView.arrowColor, lineWidth: 2).frame(width: 10, height: 10)
+                }
+                Label { Text("Widest spread") } icon: {
+                    Rectangle().fill(.secondary).frame(width: 14, height: 1.5)
+                }
+            }
         }
         .font(.footnote)
         .foregroundStyle(.secondary)
         .accessibilityElement(children: .combine)
-    }
-
-    @ViewBuilder private var items: some View {
-        Label { Text("Seen") } icon: { Circle().fill(GroupPlotView.arrowColor).frame(width: 10, height: 10) }
-        Label { Text("Estimated") } icon: {
-            Circle().strokeBorder(GroupPlotView.arrowColor, lineWidth: 2).frame(width: 10, height: 10)
-        }
-        Label("Centre", systemImage: "plus")
-        Label { Text("Widest spread") } icon: {
-            Rectangle().fill(.primary).frame(width: 14, height: 1.5)
-        }
     }
 }
