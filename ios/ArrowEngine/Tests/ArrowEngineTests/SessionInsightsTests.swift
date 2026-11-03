@@ -138,7 +138,7 @@ final class SessionInsightsTests: XCTestCase {
     func testShapeNeedsFifteenHits() {
         let insights = SessionInsights(sessions: [session(ring(0, 0, radius: 2, count: 10))], now: start)
         guard case .notEnough(let shortfall) = insights.shape else { return XCTFail("expected not enough") }
-        XCTAssertEqual(shortfall, .init(have: 10, need: 15, unit: .arrows))
+        XCTAssertEqual(shortfall, .init(have: 10, need: 15, unit: .groupedArrows(perSession: 3)))
     }
 
     func testFadeComparesHalves() {

@@ -38,6 +38,8 @@ public struct SessionInsights: Sendable {
             case arrows
             /// Sessions with at least `perSession` hits.
             case sessions(perSession: Int)
+            /// Arrows from sessions with at least `perSession` hits.
+            case groupedArrows(perSession: Int)
             /// Arrows in one session.
             case arrowsInOneSession
             /// Times between arrows.
@@ -339,7 +341,7 @@ public struct SessionInsights: Sendable {
         let grouped = sessions.filter { $0.group.hits.count >= minHitsForGroup }
         let hits = grouped.reduce(0) { $0 + $1.group.hits.count }
         guard hits >= minHitsForShape else {
-            return .notEnough(Shortfall(have: hits, need: minHitsForShape, unit: .arrows))
+            return .notEnough(Shortfall(have: hits, need: minHitsForShape, unit: .groupedArrows(perSession: minHitsForGroup)))
         }
         // About each session's own centre, so that moving the sight between
         // sessions does not count as spread.
@@ -455,7 +457,8 @@ public struct SessionInsights: Sendable {
         let grouped = sessions.filter { $0.group.hits.count >= minHitsForFliers }
         let arrows = grouped.reduce(0) { $0 + $1.group.arrows.count }
         guard arrows >= minArrowsForFliers else {
-            return .notEnough(Shortfall(have: arrows, need: minArrowsForFliers, unit: .arrows))
+            return .notEnough(Shortfall(have: arrows, need: minArrowsForFliers,
+                                        unit: .groupedArrows(perSession: minHitsForFliers)))
         }
         let counts = grouped.reversed().compactMap { session -> Fliers.SessionCount? in
             guard let centre = Marked.centre(session.group.hits) else { return nil }

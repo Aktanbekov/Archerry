@@ -40,6 +40,8 @@ struct InsightsView: View {
             } description: {
                 Text("Mark the target on a session in My Shots to see insights.")
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemGroupedBackground))
         }
     }
 

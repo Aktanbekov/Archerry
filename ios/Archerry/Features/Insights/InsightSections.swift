@@ -77,6 +77,8 @@ struct InsightSection<Value: Sendable, Row: View>: View {
             return "Needs \(count(need, "arrow")) on the target. You have \(have)."
         case .sessions(let perSession):
             return "Needs \(count(need, "session")) with at least \(perSession) arrows on the target. You have \(have)."
+        case .groupedArrows(let perSession):
+            return "Needs \(count(need, "arrow")) from sessions with at least \(perSession) on the target. You have \(have)."
         case .arrowsInOneSession:
             return "Needs a session of \(need) arrows on the target. Your longest has \(have)."
         case .gaps:
