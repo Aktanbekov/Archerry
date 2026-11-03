@@ -1,89 +1,124 @@
+import ArrowEngine
 import SwiftUI
 
+/// Every session recorded or uploaded, newest first. A session opens on its
+/// highlights, where its arrows grouped, and the target mark.
 struct MyShotsView: View {
-    @Environment(ShotStore.self) private var store
-    @State private var range: DateRange = .all
-
-    private var shots: [Shot] { store.shots(in: range) }
+    @Environment(ProfileSessionStore.self) private var store
+    @State private var path: [UUID] = []
+    @State private var deleting: ProfileSession?
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVStack(spacing: 10) {
-                    header
-
-                    if shots.isEmpty {
-                        EmptyStateView(
-                            icon: "target",
-                            title: "No shots yet",
-                            message: "Analyze a video from the Home tab and your shots will collect here."
-                        )
-                        .padding(.top, 40)
-                    } else {
-                        ForEach(shots) { shot in
-                            NavigationLink(value: shot) {
-                                ShotRow(shot: shot)
+        NavigationStack(path: $path) {
+            Group {
+                if store.sessions.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Sessions Yet", systemImage: "target")
+                    } description: {
+                        Text("Record a session or upload a video of your shooting. Each one is kept here with its arrows and group size.")
+                    }
+                } else {
+                    List {
+                        ForEach(store.sessions) { session in
+                            NavigationLink(value: session.id) {
+                                SessionRow(session: session, recordingURL: store.recordingURL(for: session))
                             }
-                            .buttonStyle(PressableButtonStyle())
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                // Not a destructive role: that removes the row
+                                // before the archer has confirmed.
+                                Button {
+                                    deleting = session
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                .tint(.red)
+                            }
                         }
                     }
+                    .listStyle(.insetGrouped)
                 }
-                .screenPadding()
-                .padding(.bottom, 44)
             }
-            .background(Palette.background)
-            .scrollIndicators(.hidden)
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: Shot.self) { shot in
-                ShotResultView(shot: shot)
+            .navigationTitle("My Shots")
+            .navigationDestination(for: UUID.self) { id in
+                SessionDetailView(sessionID: id)
             }
-            .navigationDestination(for: TrajectoryRoute.self) { route in
-                TrajectoryView(shot: route.shot)
-            }
+            .deleteSessionDialog($deleting) { store.delete($0) }
         }
-    }
-
-    private var header: some View {
-        HStack {
-            Text("My Shots")
-                .font(.screenTitle)
-                .foregroundStyle(Palette.textPrimary)
-            Spacer()
-            RangeMenu(range: $range)
-        }
-        .padding(.top, 8)
-        .padding(.bottom, 6)
     }
 }
 
-struct ShotRow: View {
-    let shot: Shot
+/// A session in the list: a still from its video, when and how it was
+/// added, its arrows, and its group size once the target is marked.
+struct SessionRow: View {
+    let session: ProfileSession
+    let recordingURL: URL?
+
+    @ScaledMetric(relativeTo: .body) private var thumbnailHeight: CGFloat = 54
 
     var body: some View {
-        HStack(spacing: 14) {
-            TargetThumbnail(hit: shot.unitPoint, size: 46)
+        HStack(spacing: 12) {
+            SessionThumbnail(session: session, recordingURL: recordingURL,
+                             maximumSize: CGSize(width: 240, height: 180))
+                .frame(width: thumbnailHeight * 4 / 3, height: thumbnailHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(Format.shotDate.string(from: shot.date))
-                    .font(.system(size: 12))
-                    .foregroundStyle(Palette.textSecondary)
-                Text(Format.distance(shot.distanceFromCenter))
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(Palette.textPrimary)
-                Text("\(Format.percent(shot.confidence)) confidence")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Palette.textTertiary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.date.formatted(date: .abbreviated, time: .shortened))
+                    .font(.headline)
+                Text(detail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if let group = groupText {
+                    Text(group)
+                        .font(.subheadline)
+                } else if let status {
+                    Text(status)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
-
-            Spacer(minLength: 0)
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Palette.textTertiary)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var detail: String {
+        guard let shots = session.shots else { return session.kind.title }
+        return "\(session.kind.title) · \(Format.arrows(shots.count))"
+    }
+
+    private var groupText: String? {
+        guard let shots = session.shots, !shots.isEmpty, let target = session.target else { return nil }
+        let group = SessionGroup(shots: shots, mark: target)
+        guard let size = group.groupSize else {
+            return group.hits.isEmpty ? "No hits on the face" : "One hit on the face"
+        }
+        return "Group \(Format.distance(size))"
+    }
+
+    private var status: String? {
+        guard let shots = session.shots else { return "Not analysed" }
+        return shots.isEmpty ? "No arrows seen" : "Mark target"
+    }
+}
+
+extension View {
+    /// Asks before deleting a session, and says what happens to its video.
+    func deleteSessionDialog(_ session: Binding<ProfileSession?>,
+                             perform delete: @escaping (ProfileSession) -> Void) -> some View {
+        confirmationDialog(
+            "Delete this session?",
+            isPresented: Binding(get: { session.wrappedValue != nil },
+                                 set: { if !$0 { session.wrappedValue = nil } }),
+            titleVisibility: .visible,
+            presenting: session.wrappedValue
+        ) { target in
+            Button("Delete Session", role: .destructive) { delete(target) }
+        } message: { target in
+            Text(target.kind == .recorded
+                 ? "Its arrows, target mark and recording are deleted from this iPhone."
+                 : "Its arrows and target mark are deleted. The video stays in your photo library.")
+        }
     }
 }
 
@@ -93,24 +128,18 @@ struct RangeMenu: View {
 
     var body: some View {
         Menu {
-            ForEach(DateRange.allCases) { option in
-                Button {
-                    range = option
-                } label: {
-                    if option == range {
-                        Label(option.rawValue, systemImage: "checkmark")
-                    } else {
-                        Text(option.rawValue)
-                    }
+            Picker("Range", selection: $range) {
+                ForEach(DateRange.allCases) { option in
+                    Text(option.rawValue).tag(option)
                 }
             }
         } label: {
             HStack(spacing: 5) {
                 Text(range.rawValue)
-                    .font(.system(size: 14, weight: .medium))
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
+                    .imageScale(.small)
             }
+            .font(.subheadline.weight(.medium))
             .foregroundStyle(Palette.textPrimary)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
@@ -126,23 +155,10 @@ struct EmptyStateView: View {
     let message: String
 
     var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(Palette.textTertiary)
-            Text(title)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Palette.textPrimary)
-            Text(message)
-                .font(.system(size: 14))
-                .foregroundStyle(Palette.textSecondary)
-                .multilineTextAlignment(.center)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity)
+        ContentUnavailableView(title, systemImage: icon, description: Text(message))
     }
 }
 
 #Preview {
-    MyShotsView().environment(ShotStore())
+    MyShotsView().environment(ProfileSessionStore())
 }

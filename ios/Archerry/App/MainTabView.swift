@@ -5,7 +5,6 @@ enum AppTab: Hashable {
 }
 
 struct MainTabView: View {
-    @Environment(ShotStore.self) private var store
     @State private var selection: AppTab = .home
     /// Bumped to make HomeView open the video picker.
     @State private var analyzeRequest = 0
@@ -77,7 +76,6 @@ struct MainTabView: View {
         }
         .fullScreenCover(isPresented: $isRecordingSession) {
             RecordSessionView { isRecordingSession = false }
-                .environment(store)
         }
     }
 
@@ -101,7 +99,6 @@ struct MainTabView: View {
 
 #Preview {
     MainTabView()
-        .environment(ShotStore())
         .environment(ProfileSessionStore())
         .environment(AuthService())
 }

@@ -2,9 +2,9 @@ import ArrowEngine
 import XCTest
 
 final class SessionGroupTests: XCTestCase {
-    func shot(_ number: Int, x: Double, y: Double) -> TrackedShot {
+    func shot(_ number: Int, x: Double, y: Double, seen: Bool = true) -> TrackedShot {
         TrackedShot(number: number, startTime: Double(number), lastSeenTime: Double(number) + 0.2,
-                    impactTime: Double(number) + 0.3, landingX: x, landingY: y, landingSeen: true,
+                    impactTime: Double(number) + 0.3, landingX: x, landingY: y, landingSeen: seen,
                     weakAcquisition: false, path: [])
     }
 
@@ -91,5 +91,64 @@ final class SessionGroupTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(guess.radius, 0.03)
         XCTAssertLessThanOrEqual(guess.radius, 0.5)
         XCTAssertEqual(guess.faceSizeCM, 40)
+    }
+
+    func testTheWidestPairIsTheTwoHitsFarthestApart() throws {
+        let group = SessionGroup(shots: [
+            shot(1, x: 0.5 - 3 / 112.5, y: 0.4),
+            shot(2, x: 0.5, y: 0.4 - 2 / 200.0),
+            shot(3, x: 0.5 + 3 / 112.5, y: 0.4 - 8 / 200.0),
+            shot(4, x: 0.5 + 30 / 112.5, y: 0.4),   // a miss, farther but left out
+        ], mark: mark)
+        let pair = try XCTUnwrap(group.widestPair)
+        XCTAssertEqual(Set([pair.0.number, pair.1.number]), [1, 3])
+        let dx = pair.0.x - pair.1.x, dy = pair.0.y - pair.1.y
+        XCTAssertEqual((dx * dx + dy * dy).squareRoot(), group.groupSize!, accuracy: 1e-9)
+    }
+
+    func testAPairNeedsTwoHits() {
+        XCTAssertNil(SessionGroup(shots: [shot(1, x: 0.5, y: 0.4)], mark: mark).widestPair)
+        XCTAssertNil(SessionGroup(shots: [], mark: mark).widestPair)
+        let two = SessionGroup(shots: [shot(1, x: 0.5, y: 0.4), shot(2, x: 0.5, y: 0.41)], mark: mark)
+        XCTAssertEqual(two.widestPair.map { [$0.0.number, $0.1.number] }, [1, 2])
+    }
+
+    func testArrowsKeepWhetherTheirLandingWasSeen() {
+        let group = SessionGroup(shots: [shot(1, x: 0.5, y: 0.4), shot(2, x: 0.5, y: 0.41, seen: false)],
+                                 mark: mark)
+        XCTAssertEqual(group.arrows.map(\.landingSeen), [true, false])
+    }
+
+    func testTheSightMovesTowardsTheGroup() {
+        let lowRight = SessionGroup(shots: [shot(1, x: 0.5 + 4 / 112.5, y: 0.4 + 6 / 200.0)], mark: mark)
+        XCTAssertEqual(lowRight.instruction(for: .sight), "Move sight down and right")
+        XCTAssertEqual(lowRight.instruction(for: .aim), "Aim a little higher and left")
+
+        let high = SessionGroup(shots: [shot(1, x: 0.5, y: 0.4 - 6 / 200.0)], mark: mark)
+        XCTAssertEqual(high.instruction(for: .sight), "Move sight up")
+        XCTAssertEqual(high.instruction(for: .aim), "Aim a little lower")
+
+        let left = SessionGroup(shots: [shot(1, x: 0.5 - 4 / 112.5, y: 0.4)], mark: mark)
+        XCTAssertEqual(left.instruction(for: .sight), "Move sight left")
+        XCTAssertEqual(left.instruction(for: .aim), "Aim a little right")
+    }
+
+    func testACentredGroupNeedsNoCorrection() {
+        let centred = SessionGroup(shots: [shot(1, x: 0.5, y: 0.4)], mark: mark)
+        XCTAssertEqual(centred.instruction(for: .sight), "Sight is centred")
+        XCTAssertEqual(centred.instruction(for: .aim), "Aim is centred")
+
+        let none = SessionGroup(shots: [shot(1, x: 0.95, y: 0.95)], mark: mark)
+        XCTAssertNil(none.instruction(for: .sight))
+    }
+
+    func testMeasurementsShowADecimalOnlyBelowTen() {
+        XCTAssertEqual(SessionGroup.fractionDigits(forDisplaying: 0.04), 1)
+        XCTAssertEqual(SessionGroup.fractionDigits(forDisplaying: 9.94), 1)
+        XCTAssertEqual(SessionGroup.fractionDigits(forDisplaying: 9.96), 0)   // would read 10.0
+        XCTAssertEqual(SessionGroup.fractionDigits(forDisplaying: 10), 0)
+        XCTAssertEqual(SessionGroup.fractionDigits(forDisplaying: 48.03), 0)
+        XCTAssertEqual(SessionGroup.fractionDigits(forDisplaying: -3.2), 1)
+        XCTAssertEqual(SessionGroup.fractionDigits(forDisplaying: -12), 0)
     }
 }

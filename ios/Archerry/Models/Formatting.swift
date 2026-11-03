@@ -2,14 +2,21 @@ import ArrowEngine
 import Foundation
 
 enum Format {
-    /// Formats a centimetre measurement in whichever unit the archer picked.
+    /// Formats a centimetre measurement in whichever unit the archer picked,
+    /// to one decimal below 10 and whole numbers from 10 up.
     static func distance(_ valueCM: Double, signed: Bool = false) -> String {
         let settings = AppSettings.shared
         let value = settings.units == .imperial ? valueCM / 2.54 : valueCM
-        let text = abs(value).formatted(.number.precision(.fractionLength(1)))
+        let digits = SessionGroup.fractionDigits(forDisplaying: value)
+        let text = abs(value).formatted(.number.precision(.fractionLength(digits)))
         let suffix = settings.units.distanceSuffix
         guard signed else { return "\(text) \(suffix)" }
         return "\(value < 0 ? "-" : "+")\(text) \(suffix)"
+    }
+
+    /// A target face by its diameter, in the archer's units: "40 cm face".
+    static func faceSize(_ diameterCM: Double) -> String {
+        "\(distance(diameterCM)) face"
     }
 
     static func seconds(_ value: Double) -> String {
@@ -54,5 +61,30 @@ enum Format {
             group.horizontal.map { "\(distance(abs(center.x))) \($0 == .right ? "right" : "left")" },
         ].compactMap { $0 }
         return parts.isEmpty ? "Group on centre" : parts.joined(separator: ", ")
+    }
+
+    /// What to change for the next end, as the archer's bow is corrected:
+    /// barebow and traditional archers aim off, others move the sight.
+    static func correction(_ group: SessionGroup, bowStyle: String) -> String? {
+        group.instruction(for: correction(forBowStyle: bowStyle))
+    }
+
+    static func correction(forBowStyle bowStyle: String) -> SessionGroup.Correction {
+        bowStyle == BowStyle.barebow.rawValue || bowStyle == BowStyle.traditional.rawValue ? .aim : .sight
+    }
+
+    /// "8 arrows", "1 arrow".
+    static func arrows(_ count: Int) -> String {
+        "\(count) \(count == 1 ? "arrow" : "arrows")"
+    }
+
+    static func hits(_ count: Int) -> String {
+        "\(count) \(count == 1 ? "hit" : "hits")"
+    }
+
+    /// A clip's length as "1:05".
+    static func clock(_ duration: TimeInterval) -> String {
+        let seconds = max(0, Int(duration.rounded()))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 }

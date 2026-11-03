@@ -25,14 +25,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct ArcherryApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var store = ShotStore()
     @State private var sessionStore = ProfileSessionStore()
     @State private var auth = AuthService()
 
     var body: some Scene {
         WindowGroup {
             RootView()
-                .environment(store)
                 .environment(sessionStore)
                 .environment(auth)
                 .tint(Palette.accent)
