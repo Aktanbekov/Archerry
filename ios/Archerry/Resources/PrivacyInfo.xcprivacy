@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-	Archerry's own privacy manifest. Firebase and GoogleSignIn ship their own.
+	Archerry's own privacy manifest. Firebase and GoogleSignIn ship their own,
+	and declare more than this (see docs/app-store/privacy-answers.md).
 	Collected data is what leaves the phone: the account's name, email and
-	Firebase user ID, held in Firebase Authentication and users/{uid}.
-	Video, audio and shot analysis stay on the phone and are not collected.
-	Keep this in step with legal/privacy.html and the App Privacy answers in
-	App Store Connect.
+	Firebase user ID, held in Firebase Authentication and users/{uid}, and
+	only once an account is created. Video, audio and shot analysis stay on
+	the phone and are not collected. Keep this in step with legal/privacy.html
+	and docs/app-store/privacy-answers.md, which App Store Connect is filled
+	from.
 -->
 <plist version="1.0">
 <dict>

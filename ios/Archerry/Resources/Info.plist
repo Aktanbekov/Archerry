@@ -33,16 +33,18 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>FirebaseAppDelegateProxyEnabled</key>
 	<false/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Archerry uses the camera to record your shots for analysis.</string>
+	<string>Archerry films your session and follows each arrow in the video to find your shots. The video stays on your iPhone.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Archerry listens for the sound of each shot while you record, to find every arrow in the session.</string>
+	<string>Archerry records sound with your session video and listens for the release of each arrow as a hint when finding shots. The sound stays on your iPhone.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Archerry saves your recorded sessions to your photo library.</string>
+	<string>Archerry saves your session videos and highlight clips to your photo library when you tap Save.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Archerry needs access to your videos so it can analyse your shots.</string>
+	<string>Archerry shows the videos in your library so you can choose one to analyse. Analysis happens on your iPhone.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

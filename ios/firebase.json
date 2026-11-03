@@ -1,9 +1,16 @@
 {
+  "firestore": {
+    "rules": "firestore.rules"
+  },
   "hosting": {
     "public": "legal",
     "cleanUrls": true,
     "redirects": [
-      { "source": "/", "destination": "/privacy", "type": 302 }
+      { "source": "/", "destination": "/support", "type": 302 }
+    ],
+    "rewrites": [
+      { "source": "/privacy", "destination": "/privacy.html" },
+      { "source": "/support", "destination": "/support.html" }
     ]
   }
 }
