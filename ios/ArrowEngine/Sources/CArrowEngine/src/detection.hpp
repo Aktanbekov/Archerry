@@ -68,6 +68,15 @@ std::vector<Candidate> find_candidates(const cv::Mat& diff, const DetectParams& 
 // motion_tracker.py: adaptive_diff_threshold (L382). bounds = (x0, y0, x1, y1).
 int adaptive_diff_threshold(const cv::Mat& diff, const cv::Vec4i& bounds, int ceiling);
 
+// main()'s residual (L2862-L2868): cv2.absdiff of np.clip(background, 0,
+// 255).astype(np.uint8) (CV_32F, truncated) and gray (CV_8U), kept inside
+// bounds = (x0, y0, x1, y1) and zero outside. One pass, not three.
+cv::Mat bounded_residual(const cv::Mat& background, const cv::Mat& gray, const cv::Vec4i& bounds);
+
+// np.mean(image[y0:y1, x0:x1] > level) of a CV_8U image, bounds = (x0, y0,
+// x1, y1); 1 for an empty box.
+double fraction_above(const cv::Mat& image, const cv::Vec4i& bounds, double level);
+
 // motion_tracker.py: find_flight_candidates (L396)
 std::vector<Candidate> find_flight_candidates(const cv::Mat& residual, const cv::Mat& pair_diff,
                                               const Params& params,

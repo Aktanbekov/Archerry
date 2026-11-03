@@ -22,17 +22,6 @@ constexpr double PEAK_FLOOR = 20.0;
 constexpr double PEAK_RATIO = 1.50;
 constexpr double GHOST_RATIO = 0.65;
 
-double fraction_above(const cv::Mat& image, const cv::Vec4i& b, double level) {
-    const int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
-    if (x1 <= x0 || y1 <= y0) return 1.0;
-    uint64_t count = 0;
-    for (int y = y0; y < y1; ++y) {
-        const uint8_t* row = image.ptr<uint8_t>(y);
-        for (int x = x0; x < x1; ++x)
-            if (row[x] > level) ++count;
-    }
-    return static_cast<double>(count) / (static_cast<double>(x1 - x0) * (y1 - y0));
-}
 }  // namespace
 
 // motion_tracker.py: cached_candidate (L2972): a Candidate rebuilt from one
@@ -107,20 +96,7 @@ void CandidateStage::push(int frame_idx, const cv::Mat& gray, const FrameMotion&
     const cv::Mat& matrix = motion.matrix;
     if (!matrix.empty()) background_ = Stabiliser::warp(background_, matrix, shape);
     const cv::Mat& pair_diff = motion.pair_diff;
-    cv::Mat bg_u8(shape, CV_8U);
-    for (int y = 0; y < shape.height; ++y) {
-        const float* b = background_.ptr<float>(y);
-        uint8_t* o = bg_u8.ptr<uint8_t>(y);
-        for (int x = 0; x < shape.width; ++x) o[x] = trunc_u8(b[x]);
-    }
-    cv::Mat full_residual;
-    cv::absdiff(bg_u8, gray, full_residual);
-    const int vx0 = valid_bounds_[0], vy0 = valid_bounds_[1], vx1 = valid_bounds_[2], vy1 = valid_bounds_[3];
-    cv::Mat residual = cv::Mat::zeros(shape, CV_8U);
-    if (vx1 > vx0 && vy1 > vy0) {
-        const cv::Rect valid(vx0, vy0, vx1 - vx0, vy1 - vy0);
-        full_residual(valid).copyTo(residual(valid));
-    }
+    const cv::Mat residual = bounded_residual(background_, gray, valid_bounds_);
     const int adaptive = adaptive_diff_threshold(residual, valid_bounds_, params_.thresh);
     const int pair_threshold = adaptive_diff_threshold(pair_diff, valid_bounds_, params_.thresh);
     const double changed_fraction = fraction_above(pair_diff, valid_bounds_, std::max(22, adaptive));

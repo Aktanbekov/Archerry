@@ -96,8 +96,11 @@ std::vector<Candidate> find_candidates(const cv::Mat& diff, const DetectParams& 
     const double min_aspect = params.min_aspect / 10.0;
     const double max_aspect = params.max_aspect / 10.0;
     for (const auto& c : contours) {
+        // The area gate first, on the area Candidate computes: most contours
+        // are specks, and its moments and minAreaRect cost far more.
+        const double area = cv::contourArea(c);
+        if (!(params.min_area <= area && area <= params.max_area)) continue;
         Candidate cand(c);
-        if (!(params.min_area <= cand.area && cand.area <= params.max_area)) continue;
         if (!(min_aspect <= cand.aspect && cand.aspect <= max_aspect)) continue;
         const Box& b = cand.box;
         const cv::Mat patch = work(cv::Rect(b.x, b.y, b.w, b.h));
@@ -124,6 +127,47 @@ std::vector<Candidate> find_candidates(const cv::Mat& diff, const DetectParams& 
         out.push_back(cand);
     }
     return out;
+}
+
+cv::Mat bounded_residual(const cv::Mat& background, const cv::Mat& gray, const cv::Vec4i& bounds) {
+    cv::Mat residual = cv::Mat::zeros(gray.size(), CV_8U);
+    const int x0 = std::max(0, bounds[0]), y0 = std::max(0, bounds[1]);
+    const int x1 = std::min(gray.cols, bounds[2]), y1 = std::min(gray.rows, bounds[3]);
+    for (int y = y0; y < y1; ++y) {
+        const float* b = background.ptr<float>(y);
+        const uint8_t* g = gray.ptr<uint8_t>(y);
+        uint8_t* o = residual.ptr<uint8_t>(y);
+        for (int x = x0; x < x1; ++x) {
+            // trunc_u8, written so that it vectorises: NaN and below 0 give
+            // 0, 255 and above 255, the rest truncate.
+            float v = b[x] > 0.0f ? b[x] : 0.0f;
+            v = v < 255.0f ? v : 255.0f;
+            const int u = static_cast<int>(v), w = g[x];
+            o[x] = static_cast<uint8_t>(u > w ? u - w : w - u);
+        }
+    }
+    return residual;
+}
+
+double fraction_above(const cv::Mat& image, const cv::Vec4i& b, double level) {
+    const int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
+    if (x1 <= x0 || y1 <= y0) return 1.0;
+    const double area = static_cast<double>(x1 - x0) * (y1 - y0);
+    // A whole pixel value v is above level exactly when it is above
+    // floor(level), so the comparison can be made in bytes.
+    if (std::isnan(level)) return 0.0;
+    const double floor_level = std::floor(level);
+    if (floor_level < 0.0) return 1.0;
+    if (floor_level >= 255.0) return 0.0;
+    const uint8_t t = static_cast<uint8_t>(floor_level);
+    uint64_t count = 0;
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t* row = image.ptr<uint8_t>(y);
+        uint32_t above = 0;
+        for (int x = x0; x < x1; ++x) above += row[x] > t;
+        count += above;
+    }
+    return static_cast<double>(count) / area;
 }
 
 // motion_tracker.py: adaptive_diff_threshold (L382)

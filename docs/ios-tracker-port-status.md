@@ -1,8 +1,7 @@
 # iOS arrow tracker port: status and how to continue
 
-Last updated 2026-10-29 (trajectory acquisition). Nothing below is committed yet:
-every change is in the working tree, so check `git status` before doing
-anything else.
+Last updated 2026-11-02 (busy clips bounded, a memory guard, engine speed;
+see "Busy clips, a memory guard and engine speed").
 
 ## What was asked
 
@@ -498,7 +497,7 @@ analysis time was not collected.
   - At 1080p it is a persistent landing on the backstop curtain, next to
     where the curtain moved.
 
-**Open: the finder blows up on a cluttered, shaking clip at any size.**
+**Fixed 2026-11-02 (see the next section): the finder blew up on a cluttered, shaking clip at any size.**
 IMG_0066 is a hand-held walk through brush: 69 scenes at 1080p, 139 at
 4K.
 - Blobs per usable frame: a median of 725 and up to 2171; session1
@@ -509,6 +508,126 @@ IMG_0066 is a hand-held walk through brush: 69 scenes at 1080p, 139 at
 - Bounding this changes the finder, so it goes into
   `trajectory_finder.py` first, with `shot_regression.py`, then into the
   port, with `port_parity.py`.
+
+### Busy clips, a memory guard and engine speed (2026-11-02)
+
+**1. The finder is bounded on busy frames.** `seeds()` tried every triplet
+of seedable blobs over three frames and kept them all. Now:
+
+- At most `seed_max` (40) of a frame's seedable blobs seed: the strongest
+  by peak, ties in blob order (`np.argsort(-peak, kind="stable")`, a
+  `std::stable_sort` in C++). The others may still join a flight.
+- Seeds are yielded (Python) or visited (C++) as they are found, not
+  stored. The order is unchanged, so this part alone changes nothing.
+
+Steady clips rarely come near 40. Most seedable blobs in one frame:
+
+| Clip | Most | 99th percentile |
+|---|---|---|
+| session1 | 382, in one-frame bursts | 4 |
+| IMG_0064 | 130 | 6 |
+| IMG_0065 | 50 | 14 |
+| EX1-4, 0908-1..4 | 33 | 15 |
+| IMG_0066 (1080p) | 1531 | 1365 |
+
+So the chosen flights are the same as before on session1, EX1-4, 0908-1..4,
+IMG_0064 and IMG_0065; only flights that were never chosen differ.
+session1's flights that differ all come from a burst at frames 2683-2687
+(89.5 s), between shots 12 and 13.
+
+- `shot_regression.py --path`: 46 reported, 41/42 found, 1 missed (#16),
+  5 false, path 40/42. Against the baseline: 0 lost, 0 gained, false +0.
+  The report's shots are identical to the previous finder's. The baseline
+  file is unchanged; nothing in it moved.
+- `test_trajectory_finder.py` has a test with 150 seedable blobs a frame
+  and an arrow among them.
+
+Measured at 1080p with `arrow-track --pipeline` and `/usr/bin/time -l`, with
+everything in this section (the speed changes below too). Before and after
+ran side by side on the same Mac, which other sessions kept busy (load
+average 400-600), so the wall times are rough:
+
+| Clip | Peak memory | Instructions retired | CPU time | Wall time | Shots |
+|---|---|---|---|---|---|
+| IMG_0064 (1 arrow) | 376 -> 374 MB | 286e9 -> 259e9 | 28.9 -> 27.1 s | 46.2 -> 43.3 s | 1 -> 1, identical |
+| IMG_0065 (1 arrow) | 375 -> 366 MB | 237e9 -> 216e9 | 24.5 -> 22.6 s | 25.8 -> 23.8 s | 1 -> 1, identical |
+| IMG_0066 (no archery) | 5.60 GB -> 467 MB | 913e9 -> 175e9 | 82.8 -> 18.4 s | 189 -> 20.5 s | 8 -> 7, all false |
+
+The Python finder needs 143k seeds and 4.3k growths on it (12.7 s in
+Python). Without the bound it cannot run.
+
+**2. A memory guard.** The candidate table grows with the clip, about 80
+bytes a blob. It now stops at `kCandidateLimit` (`engine.hpp`): 4 million
+blobs, about 320 MB.
+- That is over an hour of session1-like footage (26 blobs a frame), but
+  about 3 minutes of IMG_0066.
+- An upload's first pass stops decoding once the table is full, and
+  `ArrowAnalysis` throws `Failure.tooMuchMotion` ("Too much movement to
+  find arrows"), which conforms to `LocalizedError`.
+- A live recording stops finding new flights. Frames no longer wait for
+  the finder, and the shots already committed are kept.
+- C API: `ae_candidates_full` (safe from any thread), `ae_find_flights`
+  returns -2, `AEStats.candidates_full`, and `ae_set_candidate_limit` for
+  tests. Swift: `ArrowTracker.candidatesFull`, `Stats.candidatesFull`,
+  `setCandidateLimit`. `arrow-track --candidate-limit N` exits 3.
+- IMG_0066 with `--candidate-limit 50000`: the upload stops at frame 79
+  with the error, at 0.40 GB. Live runs to the end and reports the full
+  table.
+- Normal clips never reach the limit, so their output is unchanged.
+- The app shows any analysis error other than `.noVideo` as "Couldn't read
+  this video". It could show `Failure.tooMuchMotion`'s own text instead.
+  That is in `AnalyzingView.swift`, which this change does not touch.
+
+**3. Engine speed, output byte for byte.** Two changes, both in the
+tracking stage, the pipeline's slowest in-order step:
+
+- `bounded_residual` (`detection.cpp`) builds main()'s residual in one
+  vectorisable pass: truncating the float background, the absolute
+  difference and the valid-bounds mask. It used to take a scalar loop over
+  every pixel, a full-frame `absdiff`, a zeroed frame and a copy, in both
+  the tracker and the candidate stage. `fraction_above` compares bytes
+  (a whole pixel is above `level` exactly when it is above
+  `floor(level)`), and its two copies are now one.
+- `find_candidates` checks the area gate with `contourArea` before building
+  the `Candidate`, so specks skip the moments and `minAreaRect`.
+
+Reports, traces and flights are byte-identical to the previous engine
+(`arrow-track --pipeline`) on EX1-4, session1, IMG_0064 and IMG_0065. On
+IMG_0066 they are identical to the bounded finder's without these two
+changes. Per-frame tracking, both runs side by side on the same busy
+machine:
+
+| Clip | Tracking, ms a frame | Instructions retired |
+|---|---|---|
+| session1 | 15.7 -> 13.0 | 4077e9 -> 3799e9 (-7%) |
+| EX1 | 10.4 -> 9.1 | -5% |
+| EX2 | 6.5 -> 4.3 | -5% |
+| EX3 | 7.1 -> 6.1 | -4% |
+| EX4 | 9.8 -> 6.7 | -5% |
+| IMG_0065 | 21.7 -> 16.9 | -9% |
+
+Most of the remaining work is decoding, optical flow and other OpenCV
+calls.
+
+Looked at and left alone:
+- `HoughLinesP` in the landing search: 43 of about 15,000 samples on
+  IMG_0064, and an OpenCV call whose result depends on its input's origin.
+- Copies between stages: each frame is copied once, into the queue.
+- Decoding: already 420v without copying, scaled by the decoder.
+- Fresh frame buffers each frame, such as the 8 MB float background warp:
+  about 143 page reclaims a frame on EX1 and 4 s of system time against
+  38 s of user time. Reusing them is possible but a small gain.
+
+**4. Test videos.** `tracker/media.py` finds them in `$ARCHERRY_MEDIA`,
+else `~/Code/code/archerry-media`, else the repo root. `shot_regression.py`,
+`port_parity.py`, `failure_audit.py` and `landing_clips.py` use it.
+
+**5. Removed.** `TargetWatch.swift`, `LandingFinder.swift` and
+`GrayImage.swift` were compiled into the app but used only by each other.
+They are gone, with `ios/Tools/LandingCheck`, `tracker/landing_check.py` and
+its baseline. `ios/README.md` still describes them in its feature table;
+it describes the sound-only design throughout and needs rewriting as a
+whole.
 
 ### Running the checks
 
@@ -522,7 +641,8 @@ cd ios/ArrowEngine && xcodebuild test -scheme ArrowEngine-Package \
 ```
 
 Stage S picks an iPhone simulator on the newest iOS runtime (`--simulator`
-overrides). The app build:
+overrides). The videos come from `$ARCHERRY_MEDIA` (see `tracker/media.py`).
+The app build:
 
 ```bash
 cd ios && xcodegen generate && xcodebuild -project Archerry.xcodeproj -scheme Archerry \
@@ -542,7 +662,7 @@ about 30 minutes; a slice group whose flags are unchanged is reused.
 | `Package.swift` | C++ target (`-O2 -ffp-contract=off` even in Debug), Swift API, `arrow-track` CLI, tests |
 | `scripts/build-opencv.sh` | Builds OpenCV 5.0.0 from source into `Vendor/` (gitignored) as a static-library xcframework. iOS and macOS are separate builds; iOS gets LAPACK and carotene; every slice is checked to be built as the wheel is |
 | `Sources/CArrowEngine/include/arrow_engine.h` | The C API: `ae_create`, `ae_push`, `ae_push_ycbcr`, `ae_skip`, `ae_finish`, shots, report, trace, stats, self-test |
-| `Sources/CArrowEngine/src/*.cpp` | The port. Each function names the Python function and line it mirrors. `port_version.hpp` holds the blob hashes of the three Python files it mirrors (motion_tracker.py `93e62619…`, candidates.py `159ab198…`, trajectory_finder.py `776ae209…`) |
+| `Sources/CArrowEngine/src/*.cpp` | The port. Each function names the Python function and line it mirrors. `port_version.hpp` holds the blob hashes of the three Python files it mirrors (motion_tracker.py `93e62619…`, candidates.py `159ab198…`, trajectory_finder.py `2b6ffb27…`) |
 | `Sources/CArrowEngine/src/landing_watch.cpp`, `candidates.cpp`, `trajectory_finder.cpp` | LandingWatch; the candidate stage and table; the trajectory finder and `LiveFinder` (2026-10-29) |
 | `Sources/CArrowEngine/src/player_gray.cpp` | The exact YUV-to-gray conversion |
 | `Sources/ArrowEngine/ArrowTracker.swift` | Swift wrapper |
@@ -591,10 +711,9 @@ Adds `--trace`, `--stride` and `weak_acquisition`. No detection change.
 | `Features/Profile/ProfileView.swift` | An analysed saved session reopens as its highlights |
 | `Resources/PrivacyInfo.xcprivacy` | Declares the file-timestamp API for OpenCV's `stat()` |
 
-`TargetWatch.swift`, `LandingFinder.swift` and `GrayImage.swift` are no
-longer used but are still in the project. `ios/Tools/LandingCheck` and
-`tracker/landing_check.py` depend on them. Delete them after the device
-test, and update both READMEs.
+`TargetWatch.swift`, `LandingFinder.swift` and `GrayImage.swift`, with
+`ios/Tools/LandingCheck` and `tracker/landing_check.py`, were removed on
+2026-11-02.
 
 ## What is left, in order
 
@@ -682,4 +801,6 @@ test, and update both READMEs.
   separate build, and the Mac stages never run it.
 - `xcodegen generate` after adding files. `DEVELOPMENT_TEAM` is now in
   `project.yml`, so regenerating no longer wipes it.
+- A speed change in the engine alone must leave `arrow-track --trace` and
+  `--report` byte-identical on session1 and the example clips.
 - Commit only when the user asks.
