@@ -230,6 +230,8 @@ struct AnalyzingView: View {
             phase = .failed(failure)
         } catch ArrowAnalysis.Failure.noVideo {
             phase = .failed(.noVideo)
+        } catch ArrowAnalysis.Failure.tooMuchMotion {
+            phase = .failed(.tooMuchMotion)
         } catch {
             phase = .failed(.unreadable)
         }

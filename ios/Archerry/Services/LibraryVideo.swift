@@ -9,6 +9,7 @@ enum LibraryVideo {
         case unavailable
         case noVideo
         case unreadable
+        case tooMuchMotion
 
         var errorDescription: String? {
             switch self {
@@ -16,6 +17,7 @@ enum LibraryVideo {
             case .unavailable: return "Couldn't load this video"
             case .noVideo: return "This file has no picture"
             case .unreadable: return "Couldn't read this video"
+            case .tooMuchMotion: return "Too much movement to find arrows"
             }
         }
 
@@ -27,6 +29,8 @@ enum LibraryVideo {
                 return "If it is stored in iCloud, check your connection and try again."
             case .noVideo, .unreadable:
                 return "Try another video."
+            case .tooMuchMotion:
+                return "Film from a tripod or a steady spot, with the target in view."
             }
         }
     }
