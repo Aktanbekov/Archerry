@@ -59,8 +59,13 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # iPhone only. It films with the camera, so no Mac or Vision Pro
+        # destinations either; App Store availability on those is switched
+        # off in App Store Connect (docs/app-store/connect-checklist.md).
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: "NO"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: "NO"
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: "NO"
         INFOPLIST_FILE: Archerry/Resources/Info.plist
         CODE_SIGN_ENTITLEMENTS: Archerry/Resources/Archerry.entitlements
         OTHER_LDFLAGS: "$(inherited) -ObjC"

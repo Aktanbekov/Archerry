@@ -324,7 +324,9 @@ final class AuthService {
         do {
             try await UserProfileStore.upsert(firebaseUser)
         } catch {
+            #if DEBUG
             print("[Archerry] Could not sync user profile: \(error.localizedDescription)")
+            #endif
         }
     }
 

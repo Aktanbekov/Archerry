@@ -4,7 +4,9 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // A signed-in archer owns exactly one profile document, keyed by their
-    // Firebase UID. Nobody can read or write anyone else's.
+    // Firebase UID. Nobody can read or write anyone else's. UserProfileStore
+    // is the only code that touches Firestore: it writes this document on
+    // sign-in and deletes it with the account.
     match /users/{uid} {
       allow read: if request.auth != null && request.auth.uid == uid;
       allow create, update: if request.auth != null
@@ -16,13 +18,9 @@ service cloud.firestore {
       allow delete: if request.auth != null && request.auth.uid == uid;
     }
 
-    // Same ownership rule for everything that hangs off the UID later.
-    match /videos/{uid}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
-    }
-
-    match /analyses/{uid}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
-    }
+    // Everything else is denied. Videos and shot analysis stay on the phone
+    // (see legal/privacy.html); anything new stored here needs its own
+    // owner-only rule, a line in the privacy policy and the privacy manifest,
+    // and deleting in UserProfileStore.delete.
   }
 }
